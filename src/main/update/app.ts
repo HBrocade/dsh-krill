@@ -15,6 +15,7 @@ import type { AppUpdate } from '@shared/ipc'
 type Updater = typeof import('electron-updater').autoUpdater
 
 let updater: Updater | null = null
+let configuredFeedUrl = ''
 let state: AppUpdate = {
   configured: false,
   current: '0.0.0',
@@ -40,12 +41,20 @@ function usable(): boolean {
 
 async function ensure(): Promise<Updater | null> {
   if (!usable()) return null
-  if (updater !== null) return updater
+  const feedUrl = loadConfig().appUpdateFeedUrl.trim()
+  if (updater !== null) {
+    if (feedUrl !== configuredFeedUrl) {
+      updater.setFeedURL(feedUrl)
+      configuredFeedUrl = feedUrl
+    }
+    return updater
+  }
   const mod = await import('electron-updater')
   const u = mod.autoUpdater
   u.autoDownload = false            // 下载由用户点，不偷偷占带宽
   u.autoInstallOnAppQuit = false    // 安装同样要用户确认
-  u.setFeedURL(loadConfig().appUpdateFeedUrl)
+  u.setFeedURL(feedUrl)
+  configuredFeedUrl = feedUrl
 
   u.on('update-available', (info) => { patch({ status: 'available', latest: info.version, error: null }) })
   u.on('update-not-available', () => { patch({ status: 'idle', latest: null, error: null }) })

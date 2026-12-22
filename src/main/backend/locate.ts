@@ -12,7 +12,7 @@
  */
 import { app } from 'electron'
 import { spawnSync } from 'node:child_process'
-import { accessSync, constants, existsSync, readFileSync, readdirSync } from 'node:fs'
+import { accessSync, constants, existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { hydratePath } from './user-path.ts'
 
@@ -65,8 +65,11 @@ export function nodeFlagsFor(isElectron: boolean): readonly string[] {
  * 版本号比较在 DSH_BIN 指向一份读不出版本的运行时时会失灵，探测不会。
  */
 export function webProfileFlags(bin: string): string[] {
+  // PATH 上的 dsh 可能是符号链接，先解析真实路径再向上找兄弟包
+  let real = bin
+  try { real = realpathSync(bin) } catch { /* 保持原路径 */ }
   // bin 形如 <root>/node_modules/@deepseek-ai/dsh/lib/bin.js
-  const libDir = join(bin, '..', '..', '..', 'dsh-web-app', 'lib')
+  const libDir = join(real, '..', '..', '..', 'dsh-web-app', 'lib')
   try {
     for (const f of readdirSync(libDir)) {
       if (!f.endsWith('.js')) continue

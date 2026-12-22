@@ -167,8 +167,8 @@ export function UpdatesPanel(): React.JSX.Element {
             <div className="npm-net-foot">
               <button
                 className="btn"
-                disabled={npm !== null
-                  && npmDraft.registry === npm.registry && npmDraft.proxy === npm.proxy}
+                disabled={busy !== null
+                  || (npm !== null && npmDraft.registry === npm.registry && npmDraft.proxy === npm.proxy)}
                 onClick={() => {
                   void act('npm', () => window.dsh['update:setNpmConfig'](npmDraft),
                     () => 'npm 网络设置已保存，下次升级生效')
@@ -191,7 +191,7 @@ export function UpdatesPanel(): React.JSX.Element {
         {r.cli.upgradable ? (
           <div className="muted hint">
             新版本装到应用数据目录（App 内的资源目录签名后只读），启动时优先于出厂版本。
-            升级后需要重启后端才会切过去。
+            升级完成后会自动重启后端并验证新版本。
           </div>
         ) : null}
       </div>
@@ -237,7 +237,7 @@ export function UpdatesPanel(): React.JSX.Element {
           </table>
         )}
         {upgradablePlugins.length > 0 ? (
-          <div className="muted hint">插件升级在「插件」面板里操作（P3 阶段）。</div>
+          <div className="muted hint">插件管理与重装请在「插件」面板操作。</div>
         ) : null}
         {runtimeOnes.length > 0 ? (
           <div className="muted hint">

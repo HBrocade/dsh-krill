@@ -33,6 +33,8 @@ let status: BackendStatus = {
   dshSource: null, pid: null, restarts: 0, message: null,
 }
 let quitting = false
+let stopIntent: 'none' | 'manual' | 'restart' | 'quit' = 'none'
+let startInFlight: Promise<string> | null = null
 let readyAt = 0
 const listeners = new Set<(s: BackendStatus) => void>()
 
@@ -67,9 +69,9 @@ function probe(url: string, timeoutMs = 2_000): Promise<boolean> {
   })
 }
 
-async function waitReady(url: string, deadline: number): Promise<void> {
+async function waitReady(url: string, deadline: number, shouldStop: () => boolean): Promise<void> {
   for (;;) {
-    if (quitting) throw new Error('应用正在退出')
+    if (quitting || shouldStop()) throw new Error('后端启动已中止')
     if (await probe(url)) return
     if (Date.now() > deadline) throw new Error(`后端就绪探测超时：${url}`)
     await new Promise((r) => setTimeout(r, PROBE_INTERVAL_MS))
@@ -77,12 +79,37 @@ async function waitReady(url: string, deadline: number): Promise<void> {
 }
 
 /**
- * 启动后端。已在运行则直接返回当前地址。
- * @returns 就绪的 http://127.0.0.1:<port>
+ * 终止指定子进程：SIGTERM → 宽限期后检查 exitCode/signalCode → SIGKILL。
+ * 不能依赖 `proc.killed`：该属性在成功发送 SIGTERM 后就会立刻变为 true。
  */
-export async function start(): Promise<string> {
-  if (child !== null && status.url !== null) return status.url
+function terminateProcess(proc: ChildProcess, label: string): void {
+  if (proc.exitCode !== null || proc.signalCode !== null) return
+  log(`${label}（SIGTERM）`)
+  try { proc.kill('SIGTERM') } catch { /* 已退出 */ }
+  const killTimer = setTimeout(() => {
+    if (proc.exitCode !== null || proc.signalCode !== null) return
+    log('后端未在宽限期内退出，强制 SIGKILL', 'stderr')
+    try { proc.kill('SIGKILL') } catch { /* 已退出 */ }
+  }, KILL_GRACE_MS)
+  killTimer.unref?.()
+  proc.once('exit', () => { clearTimeout(killTimer) })
+}
 
+/**
+ * 启动后端。已在运行或正在启动中则直接复用。
+ * @returns 就绪的 http://127.0.0.1:<port>（可能含 query token）
+ */
+export function start(): Promise<string> {
+  if (child !== null && status.url !== null) return Promise.resolve(status.url)
+  if (startInFlight !== null) return startInFlight
+
+  stopIntent = 'none'
+  const run = doStart()
+  startInFlight = run
+  return run.finally(() => { startInFlight = null })
+}
+
+async function doStart(): Promise<string> {
   phase('locating')
   const found = locateDsh()
   if (found === null) {
@@ -114,14 +141,30 @@ export async function start(): Promise<string> {
     let urlSeen: string | null = null
     const recent: string[] = []
     const deadline = Date.now() + READY_TIMEOUT_MS
+    const shouldStop = (): boolean => settled || child !== proc || stopIntent !== 'none'
 
     const finish = (err: Error | null, url?: string): void => {
       if (settled) return
       settled = true
-      if (err !== null) { phase('failed', err.message); reject(err) }
-      else {
+      clearTimeout(readyTimer)
+      if (err !== null) {
+        if (proc.exitCode === null && proc.signalCode === null) {
+          terminateProcess(proc, '后端启动失败，终止残留进程')
+        }
+        if (child === proc) {
+          child = null
+          setStatus({ pid: null, url: null, port: null })
+        }
+        if (stopIntent === 'none') phase('failed', err.message)
+        reject(err)
+      } else {
         readyAt = Date.now()
-        setStatus({ phase: 'ready', url: url ?? null, port: url === undefined ? null : Number(new URL(url).port), message: null })
+        setStatus({
+          phase: 'ready',
+          url: url ?? null,
+          port: url === undefined ? null : Number(new URL(url).port),
+          message: null,
+        })
         resolve(url as string)
       }
     }
@@ -138,7 +181,9 @@ export async function start(): Promise<string> {
         const ready = parseReadyUrl(line)
         if (ready !== null && urlSeen === null) {
           urlSeen = ready
-          waitReady(ready, deadline).then(() => finish(null, ready)).catch((e: Error) => finish(e))
+          waitReady(ready, deadline, shouldStop)
+            .then(() => finish(null, ready))
+            .catch((e: Error) => finish(e))
         }
       })
     }
@@ -156,6 +201,8 @@ export async function start(): Promise<string> {
 
     proc.on('exit', (code, signal) => {
       log(`后端退出 code=${code} signal=${signal}`)
+      // 忽略旧进程的延迟退出事件，避免覆盖新启动的进程状态
+      if (child !== proc) return
       const wasReady = status.phase === 'ready'
       child = null
       setStatus({ pid: null, url: null, port: null })
@@ -165,11 +212,11 @@ export async function start(): Promise<string> {
         ))
         return
       }
-      if (quitting) return
+      if (quitting || stopIntent !== 'none') return
       if (wasReady) void handleCrash(code, signal)
     })
 
-    setTimeout(() => {
+    const readyTimer = setTimeout(() => {
       if (!settled) {
         finish(new Error(
           `等待后端就绪超时（${READY_TIMEOUT_MS / 1000}s）。最近输出：\n${recent.slice(-10).join('\n')}`,
@@ -204,38 +251,36 @@ async function handleCrash(code: number | null, signal: NodeJS.Signals | null): 
 }
 
 /** 优雅停止：SIGTERM → 宽限 → SIGKILL。 */
-export function stop(): void {
+export function stop(reason: 'manual' | 'restart' | 'quit' = 'manual'): void {
+  stopIntent = reason
   const proc = child
-  if (proc === null || proc.killed) return
-  log('停止后端（SIGTERM）')
-  try { proc.kill('SIGTERM') } catch { /* 已退出 */ }
-  setTimeout(() => {
-    if (proc.killed) return
-    log('后端未在宽限期内退出，强制 SIGKILL', 'stderr')
-    try { proc.kill('SIGKILL') } catch { /* 已退出 */ }
-  }, KILL_GRACE_MS)
+  if (reason === 'manual') {
+    setStatus({ phase: 'idle', url: null, port: null, pid: null, message: null })
+  }
+  if (proc === null) return
+  terminateProcess(proc, '停止后端')
 }
 
 /** 手动重启：停掉旧的，等它真的退出再起新的。 */
 export async function restart(): Promise<string> {
   setStatus({ restarts: 0 })
   const proc = child
-  if (proc !== null) {
+  if (proc !== null && proc.exitCode === null && proc.signalCode === null) {
     phase('restarting')
     await new Promise<void>((resolve) => {
       const done = (): void => resolve()
-      proc.once('exit', done)
-      stop()
-      // 兜底：进程已经是僵尸、exit 不会再来时不要永远卡住
-      setTimeout(done, KILL_GRACE_MS + 1_000)
+      const guardTimer = setTimeout(done, KILL_GRACE_MS + 1_500)
+      proc.once('exit', () => { clearTimeout(guardTimer); done() })
+      stop('restart')
     })
-    child = null
+    if (child === proc) child = null
   }
   return start()
 }
 
 export function markQuitting(): void {
   quitting = true
+  stopIntent = 'quit'
 }
 
 export function currentDsh(): LocatedDsh | null { return located }

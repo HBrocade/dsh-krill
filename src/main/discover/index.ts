@@ -165,11 +165,24 @@ function readContent(message: Record<string, unknown> | undefined): string {
  * 兼容开关各不相同（settings.yaml 里那一堆 compat 就是为它们准备的），
  * 为了问一句话而踩中其中一个，不如一个都不带。
  */
-async function ask(baseUrl: string, key: string | null, model: string, query: string): Promise<string> {
+async function ask(
+  baseUrl: string,
+  key: string | null,
+  headers: Readonly<Record<string, string>>,
+  model: string,
+  query: string,
+): Promise<string> {
   const url = `${baseUrl.replace(/\/+$/, '')}/chat/completions`
+  const extra: Record<string, string> = {}
+  for (const [k, v] of Object.entries(headers)) {
+    const lower = k.toLowerCase()
+    if (lower === 'authorization' || lower === 'content-type') continue
+    extra[k] = v
+  }
   const res = await fetch(url, {
     method: 'POST',
     headers: {
+      ...extra,
       'content-type': 'application/json',
       ...(key === null ? {} : { authorization: `Bearer ${key}` }),
     },
@@ -195,6 +208,7 @@ async function ask(baseUrl: string, key: string | null, model: string, query: st
 }
 
 export async function search(args: { routeId: string; model: string; query: string }): Promise<DiscoverRecord> {
+  if (searching) throw new Error('已有检索正在进行，请稍候')
   const query = args.query.trim()
   if (query === '') throw new Error('先说清楚要找什么样的插件')
   const route = chatRoutes().find((r) => r.id === args.routeId)
@@ -216,7 +230,7 @@ export async function search(args: { routeId: string; model: string; query: stri
     error: null,
   }
   try {
-    record.raw = await ask(route.baseUrl, routeKey(route), model, query)
+    record.raw = await ask(route.baseUrl, routeKey(route), route.headers, model, query)
     record.hits = parseHits(record.raw)
     log(`插件检索：${route.id}/${model} 回了 ${String(record.hits.length)} 条候选`)
   } catch (e) {

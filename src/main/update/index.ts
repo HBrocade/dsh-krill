@@ -15,7 +15,7 @@ import { desktopPluginsRoot } from '../plugins/inventory.ts'
 import * as corePatch from '../plugins/core-patch.ts'
 import * as manage from '../plugins/manage.ts'
 import * as supervisor from '../backend/supervisor.ts'
-import { readdirSync, existsSync } from 'node:fs'
+import { readdirSync, existsSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import type { UpdateReport } from '@shared/ipc'
 
@@ -36,7 +36,9 @@ let timer: NodeJS.Timeout | null = null
 let inFlight: Promise<UpdateReport> | null = null
 let upgradeInFlight: Promise<string> | null = null
 
-export function getReport(): UpdateReport { return structuredClone(report) }
+export function getReport(): UpdateReport {
+  return structuredClone({ ...report, app: appUpdate.snapshot() })
+}
 
 export function onChange(fn: (r: UpdateReport) => void): () => void {
   listeners.add(fn)
@@ -137,28 +139,48 @@ export function pendingCount(): number {
 }
 
 /**
- * 扫出所有声明了代码级补丁的 mod。
- *
- * 目录布局是 `<root>/<name>` 或 `<root>/@scope/<name>`，所以只需要下探一层。
+ * 扫出所有声明了代码级补丁的 mod（含托管目录与各 profile 中通过软链接入的本地开发插件）。
  */
 function modsWithCorePatches(): Array<{ dir: string; name: string }> {
-  const root = desktopPluginsRoot()
-  if (!existsSync(root)) return []
   const out: Array<{ dir: string; name: string }> = []
-  const scan = (base: string, rel: string, depth: number): void => {
-    let names: string[]
-    try { names = readdirSync(base) } catch { return }
-    for (const n of names) {
-      const d = join(base, n)
-      const r = rel === '' ? n : `${rel}/${n}`
-      if (existsSync(join(d, 'package.json'))) {
-        if (corePatch.readDecls(d).length > 0) out.push({ dir: d, name: r })
-      } else if (depth > 0) {
-        scan(d, r, depth - 1)   // @scope/ 那一层
-      }
+  const seenReal = new Set<string>()
+  const pushIfPatchable = (dir: string, name: string): void => {
+    if (!existsSync(join(dir, 'package.json'))) return
+    let real = dir
+    try { real = realpathSync(dir) } catch { /* 保持原路径 */ }
+    if (seenReal.has(real)) return
+    if (corePatch.readDecls(real).length > 0) {
+      seenReal.add(real)
+      out.push({ dir: real, name })
     }
   }
-  scan(root, '', 1)
+
+  const root = desktopPluginsRoot()
+  if (existsSync(root)) {
+    const scan = (base: string, rel: string, depth: number): void => {
+      let names: string[]
+      try { names = readdirSync(base) } catch { return }
+      for (const n of names) {
+        const d = join(base, n)
+        const r = rel === '' ? n : `${rel}/${n}`
+        if (existsSync(join(d, 'package.json'))) {
+          pushIfPatchable(d, r)
+        } else if (depth > 0) {
+          scan(d, r, depth - 1)   // @scope/ 那一层
+        }
+      }
+    }
+    scan(root, '', 1)
+  }
+
+  for (const profile of plugins.listProfiles()) {
+    const manifest = plugins.readManifest(profile)
+    if (manifest === null) continue
+    for (const name of Object.keys(manifest.dependencies)) {
+      const dir = manage.resolveInstalledPluginDir(profile, name)
+      if (dir !== null) pushIfPatchable(dir, name)
+    }
+  }
   return out
 }
 
@@ -290,9 +312,29 @@ export function upgradeCli(args: { confirm: boolean } = { confirm: false }): Pro
     patch({ cli: { ...report.cli, upgradeStep: line.slice(0, 200) } })
   }
   upgradeInFlight = cli.install(latest, step)
-    .then(async (got) => {
+    .then(async ({ version: got, retired }) => {
       step('正在把 mod 的代码级补丁重打到新版本上…')
       const off = await reconcileMods(mods, step)
+
+      // 必须先重启验证新后端确实能跑起来，成功后再删旧树；失败立即回滚并上报错误
+      step('正在重启后端并验证新版本…')
+      try {
+        await supervisor.restart()
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e)
+        log(`升级后重启后端失败，正在回滚运行时：${msg}`, 'stderr')
+        step('⚠ 新版本启动失败，正在回滚到升级前版本…')
+        cli.rollbackSwap(retired)
+        try {
+          await supervisor.restart()
+          step('已回滚至升级前版本并恢复运行')
+        } catch (re: unknown) {
+          log(`回滚后重启旧后端也失败：${re instanceof Error ? re.message : String(re)}`, 'stderr')
+        }
+        throw new Error(`新版本 ${got} 启动失败（已尝试回滚）：${msg}`)
+      }
+
+      cli.commitSwap(retired)
       patch({
         cli: {
           ...report.cli,
@@ -301,23 +343,7 @@ export function upgradeCli(args: { confirm: boolean } = { confirm: false }): Pro
           atRiskPatches: appliedCorePatches(),
         },
       })
-
-      // 必须自己重启，不能只提示「重启后生效」。
-      //
-      // 换树是把目录整个 rename 掉的，而老进程还活着 —— 它的代码是旧版的，
-      // 脚下的静态资源却已经是新版的。实测这个组合的表现是前端白屏加一句
-      // `web boot: window.__ModuleLoader__ bootstrap facade is missing`：
-      // 旧 host 不会给新前端注入引导。用户看到的是「升级完就坏了」，
-      // 而日志里那句提示远在几十行之前，没人会把两件事联系起来。
-      step('正在重启后端…')
-      try {
-        await supervisor.restart()
-        step('✓ 后端已重启，新版本生效')
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e)
-        log(`升级后重启后端失败：${msg}`, 'stderr')
-        step(`⚠ 升级完成，但后端重启失败：${msg} —— 请手动重启`)
-      }
+      step('✓ 后端已重启，新版本生效')
       return off.length === 0
         ? got
         : `${got}（${off.join('、')} 与新版本不兼容，已停用 —— 可在插件面板卸载，或等它更新后重装）`

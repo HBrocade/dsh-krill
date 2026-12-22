@@ -7,7 +7,8 @@ import { UpdatesPanel } from './panels/UpdatesPanel.tsx'
 import { ProvidersPanel } from './panels/ProvidersPanel.tsx'
 import { PluginsPanel } from './panels/PluginsPanel.tsx'
 import { BridgePanel } from './panels/BridgePanel.tsx'
-import { Placeholder } from './panels/Placeholder.tsx'
+
+const VALID_PANELS = new Set<PanelId>(['chat', 'plugins', 'providers', 'updates', 'bridge', 'logs'])
 
 export function App(): React.JSX.Element {
   const [panel, setPanel] = useState<PanelId>('chat')
@@ -17,7 +18,9 @@ export function App(): React.JSX.Element {
   useEffect(() => {
     void window.dsh['backend:status']().then(setBackend)
     const off = window.dsh.on('backend:changed', setBackend)
-    const offNav = window.dsh.on('nav:goto', ({ panel: p }) => { setPanel(p as PanelId) })
+    const offNav = window.dsh.on('nav:goto', ({ panel: p }) => {
+      setPanel(VALID_PANELS.has(p as PanelId) ? (p as PanelId) : 'chat')
+    })
     return () => { off(); offNav() }
   }, [])
 

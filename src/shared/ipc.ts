@@ -698,8 +698,8 @@ export interface InvokeMap {
   'plugins:state': () => PluginsState
   'plugins:refresh': () => OpResult<PluginsState>
   'plugins:install': (args: { spec: string; channel: 'injected' | 'official' }) => OpResult<InstallOutcome>
-  'plugins:uninstall': (args: { name: string }) => OpResult<string>
-  'plugins:setDisabled': (args: { name: string; disabled: boolean }) => OpResult<string>
+  'plugins:uninstall': (args: { name: string; profile?: string }) => OpResult<string>
+  'plugins:setDisabled': (args: { name: string; disabled: boolean; profile?: string }) => OpResult<string>
   'plugins:patchDoctor': (args: { fix: boolean }) => OpResult<PatchHealth>
 
   'discover:state': () => DiscoverState

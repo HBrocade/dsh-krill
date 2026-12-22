@@ -107,11 +107,18 @@ export function ProvidersPanel(): React.JSX.Element {
     key: string,
     fn: () => Promise<OpResult<unknown>>,
     okText: (v: unknown) => string,
-  ): Promise<void> => {
+  ): Promise<boolean> => {
     setBusy(key); setNote(null)
-    const res = await fn()
-    setBusy(null)
-    setNote(res.ok ? { kind: 'ok', text: okText(res.value) } : { kind: 'err', text: res.error })
+    try {
+      const res = await fn()
+      setNote(res.ok ? { kind: 'ok', text: okText(res.value) } : { kind: 'err', text: res.error })
+      return res.ok
+    } catch (e) {
+      setNote({ kind: 'err', text: e instanceof Error ? e.message : String(e) })
+      return false
+    } finally {
+      setBusy(null)
+    }
   }, [])
 
   const keyed = useMemo(() => (r?.routes ?? []).filter((x) => x.hasKey), [r])
@@ -158,6 +165,14 @@ export function ProvidersPanel(): React.JSX.Element {
           onClick={() => { void act('check', () => window.dsh['catalog:refresh']({ force: false }), () => '检查完成') }}
         >
           {r.checking ? '检查中…' : '检查供应商'}
+        </button>
+        <button
+          className="btn"
+          disabled={r.checking || busy !== null}
+          title="跳过 6 小时探测缓存，重新拉取元数据并实测模型"
+          onClick={() => { void act('force', () => window.dsh['catalog:refresh']({ force: true }), () => '强制重测完成') }}
+        >
+          强制重测
         </button>
         <span className="spacer" />
       </div>
@@ -318,7 +333,7 @@ export function ProvidersPanel(): React.JSX.Element {
                             `apply:${route.id}`,
                             () => window.dsh['catalog:apply']({ routeId: route.id, modelIds: [...right] }),
                             (v) => `已写入 ${String(v)} 个模型，重启后端后出现在选择器里`,
-                          )
+                          ).then((ok) => { if (ok) setPicked((p) => ({ ...p, [route.id]: undefined })) })
                         }}
                       >
                         {dirty ? `写入配置（${String(right.size)}）` : '没有改动'}
@@ -342,7 +357,7 @@ export function ProvidersPanel(): React.JSX.Element {
                               `clear:${route.id}`,
                               () => window.dsh['catalog:clear']({ routeId: route.id }),
                               (v) => `已撤回 ${String(v)} 个补充模型，目录恢复整份服务`,
-                            )
+                            ).then((ok) => { if (ok) setPicked((p) => ({ ...p, [route.id]: undefined })) })
                           }}
                         >
                           恢复默认

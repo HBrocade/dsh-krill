@@ -62,6 +62,9 @@ export function killAll(): void {
   }
 }
 
+/** stdout 缓冲上限：10MB，防止异常输出撑爆内存。 */
+const MAX_STDOUT = 10 * 1024 * 1024
+
 export function run(req: RunRequest, allowedRoots: readonly string[]): Promise<RunResult> {
   const located = locateDsh()
   if (located === null) throw new Error('找不到 dsh，无法执行任务')
@@ -72,8 +75,9 @@ export function run(req: RunRequest, allowedRoots: readonly string[]): Promise<R
   // 固定用 headless —— 一次性任务只有它合适，不做成可配置项徒增调用方负担
   const profile = 'headless'
   const timeoutMs = req.timeoutMs ?? 300_000
-  // 凭据与模型跟着聊天走，见 headless-overlay.ts
-  const argv = [located.bin, '--profile', profile, '--patch', writeOverlay(), task]
+  // 凭据与模型跟着聊天走，见 headless-overlay.ts；
+  // 双 `--` 分别终止 dsh 外层与 dsh-headless 内层 Commander 的选项解析，防止 prompt 被误判为参数或子命令
+  const argv = [located.bin, '--profile', profile, '--patch', writeOverlay(), '--', '--', task]
   const started = Date.now()
 
   log(`桥接任务开始：profile=${profile} cwd=${cwd} 长度=${task.length}`)
@@ -92,18 +96,25 @@ export function run(req: RunRequest, allowedRoots: readonly string[]): Promise<R
     running.add(proc)
 
     let out = ''
+    let outTruncated = false
     let err = ''
     // headless 的 stdout 只在退出时写一次最终答案，跑的过程中恒为 0 字节；
     // 推理增量是实时流进 stderr 的（`dsh: reasoning:` 段），进度要看 stderr 的动静
     let errBytes = 0
     let lastErrAt = 0
     let timedOut = false
+    let settled = false
+    let killTimer: NodeJS.Timeout | null = null
     const secs = (ms: number): string => String(Math.round(ms / 1000))
     const timer = setTimeout(() => {
       timedOut = true
       try { proc.kill('SIGTERM') } catch { /* 已退出 */ }
       // 宽限后强杀，避免卡死的任务永远占着并发额度
-      setTimeout(() => { try { proc.kill('SIGKILL') } catch { /* 已退出 */ } }, 5_000)
+      killTimer = setTimeout(() => {
+        if (proc.exitCode === null && proc.signalCode === null) {
+          try { proc.kill('SIGKILL') } catch { /* 已退出 */ }
+        }
+      }, 5_000)
     }, timeoutMs)
 
     // 一次真实任务能跑七八分钟，中间一声不吭 —— 日志里加个心跳，
@@ -116,7 +127,20 @@ export function run(req: RunRequest, allowedRoots: readonly string[]): Promise<R
         + (lastErrAt === 0 ? '尚无输出' : `距上次输出 ${secs(now - lastErrAt)}s`))
     }, 60_000)
 
-    proc.stdout?.on('data', (d: Buffer) => { out += d.toString() })
+    const cleanup = (): void => {
+      clearTimeout(timer)
+      if (killTimer !== null) { clearTimeout(killTimer); killTimer = null }
+      clearInterval(beat)
+      running.delete(proc)
+    }
+
+    proc.stdout?.on('data', (d: Buffer) => {
+      out += d.toString()
+      if (out.length > MAX_STDOUT) {
+        out = out.slice(-MAX_STDOUT)
+        outTruncated = true
+      }
+    })
     proc.stderr?.on('data', (d: Buffer) => {
       errBytes += d.length
       lastErrAt = Date.now()
@@ -124,11 +148,16 @@ export function run(req: RunRequest, allowedRoots: readonly string[]): Promise<R
       if (err.length > 8_000) err = err.slice(-8_000)
     })
     proc.on('error', (e) => {
-      clearTimeout(timer); clearInterval(beat); running.delete(proc)
+      if (settled) return
+      settled = true
+      cleanup()
       reject(new Error(`无法启动 dsh：${e.message}`))
     })
-    proc.on('exit', (code, signal) => {
-      clearTimeout(timer); clearInterval(beat); running.delete(proc)
+    // 监听 close 而非 exit：确保 stdout/stderr 管道完全排空再返回，避免尾段输出被截断或变空
+    proc.on('close', (code, signal) => {
+      if (settled) return
+      settled = true
+      cleanup()
       const durationMs = Date.now() - started
       // 带上 signal：dsh 收到 SIGTERM 后是干净退出的（code=0），
       // 只看 code 会把「被掐断」误读成「成功」
@@ -140,8 +169,9 @@ export function run(req: RunRequest, allowedRoots: readonly string[]): Promise<R
       if (code === 0 && !timedOut && out.trim() === '') {
         log('桥接任务没有文字回答：dsh 正常结束，但模型最后没给出文本（多半是上游返回了空回答）', 'stderr')
       }
+      const text = outTruncated ? `[输出超过 10MB，已保留末尾部分]\n${out.trim()}` : out.trim()
       resolve({
-        text: out.trim(),
+        text,
         exitCode: code ?? -1,
         durationMs,
         timedOut,
@@ -149,36 +179,4 @@ export function run(req: RunRequest, allowedRoots: readonly string[]): Promise<R
       })
     })
   })
-}
-
-/**
- * 把 code review 请求组装成一段任务描述。
- *
- * 刻意写成「第二意见」的口吻 —— 这个接口的用途就是让另一个模型
- * 从不同角度看同一份改动，而不是复述已有结论。
- */
-export function buildReviewPrompt(args: {
-  diff?: string
-  ref?: string
-  focus?: string
-}): string {
-  const parts: string[] = [
-    '你是一位独立的代码审查者，正在为另一个 AI 的工作提供第二意见。',
-    '请只报告你有把握的问题，并给出具体位置与可复现的失败场景；',
-    '没有把握的猜测请明确标注为猜测。不要复述改动做了什么。',
-    '',
-  ]
-  if (args.focus !== undefined && args.focus.trim() !== '') {
-    parts.push(`重点关注：${args.focus.trim()}`, '')
-  }
-  if (args.diff !== undefined && args.diff.trim() !== '') {
-    parts.push('待审查的 diff：', '```diff', args.diff.trim(), '```')
-  } else {
-    const ref = args.ref !== undefined && args.ref.trim() !== '' ? args.ref.trim() : 'HEAD'
-    parts.push(
-      `请先在当前工作目录运行 \`git diff ${ref}\`（若无输出则试 \`git diff ${ref}~1 ${ref}\`）`,
-      '拿到改动内容，然后审查它。',
-    )
-  }
-  return parts.join('\n')
 }

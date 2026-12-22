@@ -15,7 +15,14 @@ export function LogsPanel(): React.JSX.Element {
   const viewRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
-    void window.dsh['log:tail'](2000).then(setLines)
+    void window.dsh['log:tail'](2000).then((initial) => {
+      setLines((prev) => {
+        const map = new Map<number, LogLine>()
+        for (const l of initial) map.set(l.seq, l)
+        for (const l of prev) map.set(l.seq, l)
+        return [...map.values()].sort((a, b) => a.seq - b.seq).slice(-2000)
+      })
+    })
     // 增量订阅时按 seq 去重：面板挂载与首次 tail 之间可能漏进/重进几行
     return window.dsh.on('log:line', (line) => {
       setLines((prev) => (prev.length > 0 && prev[prev.length - 1]!.seq >= line.seq

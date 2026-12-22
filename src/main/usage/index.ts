@@ -42,14 +42,12 @@ function officialOnly(cur: UsageReport['current']): ModelUsage | null {
 function assemble(): UsageReport {
   const current = project.current(activeSessionId())
   const officialTotals = officialOnly(current)
+  const billingId = activeSessionId() ?? (officialTotals !== null ? current?.id ?? null : null)
   return {
     current,
-    // 不在这里算 recent：它要把最近 6 个会话全解一遍，实测 659ms（其中一个 7.4MB），
-    // 而这个函数在流式回答期间每 600ms 就会被调一次，全压在主进程上 ——
-    // 表现就是切模型、切思考级别这类操作发卡。界面目前也不显示它。
     recent: [],
     balance: latest,
-    billing: billing.get(activeSessionId()),
+    billing: billing.get(billingId),
     trackedSessions: billing.count(),
     hasApiKey: hasApiKey(),
     usesOfficial: officialTotals !== null,
@@ -87,7 +85,7 @@ export async function refresh(): Promise<UsageReport> {
     // 只给走过官方路由的会话记账 —— 别家路由的消耗根本不经这个账户
     const cur = project.current(activeSessionId())
     if (cur?.models.some((m) => m.official) === true) {
-      billing.record(activeSessionId(), next)
+      billing.record(activeSessionId() ?? cur.id, next)
     }
   } catch (e) {
     lastError = e instanceof Error ? e.message : String(e)
@@ -104,6 +102,14 @@ const subscribers = new Set<(r: UsageReport) => void>()
 let watcher: FSWatcher | null = null
 let watching: string | null = null
 let debounce: NodeJS.Timeout | null = null
+let retryTimer: NodeJS.Timeout | null = null
+
+function clearRetry(): void {
+  if (retryTimer !== null) {
+    clearTimeout(retryTimer)
+    retryTimer = null
+  }
+}
 
 /** 订阅用量变化：会话切换、或当前会话有新内容落盘时触发。 */
 export function onChanged(fn: (r: UsageReport) => void): () => void {
@@ -129,18 +135,32 @@ function schedule(): void {
   debounce = setTimeout(() => { debounce = null; emit() }, 600)
 }
 
-/** 把文件监听切到某个会话上。 */
-function rewatch(sessionId: string | null): void {
+/** 把文件监听切到某个会话上；新会话日志尚未落盘时做有限次退避重试。 */
+function rewatch(sessionId: string | null, attempt = 0): void {
+  if (attempt === 0) clearRetry()
   const file = sessionId === null ? null : project.findById(sessionId)
   const path = file?.path ?? null
-  if (path === watching) return
+  if (path !== null && path === watching) return
+  if (path === null) {
+    watcher?.close()
+    watcher = null
+    watching = null
+    if (sessionId !== null && attempt < 15) {
+      retryTimer = setTimeout(() => {
+        retryTimer = null
+        rewatch(sessionId, attempt + 1)
+      }, 1_000)
+      retryTimer.unref?.()
+    }
+    return
+  }
   watcher?.close()
   watcher = null
   watching = path
-  if (path === null) return
   try {
     // 只听当前这一个文件，不听整棵 sessions 目录 —— 那底下几十个会话，全听是浪费
     watcher = watchFile(path, () => { schedule() })
+    if (attempt > 0) emit()
   } catch (e) {
     log(`监听会话日志失败：${e instanceof Error ? e.message : String(e)}`, 'stderr')
   }
@@ -179,6 +199,7 @@ export function start(): void {
 
 /** 退出时收掉监听，别留 fd。 */
 export function stop(): void {
+  clearRetry()
   if (sweeper !== null) { clearInterval(sweeper); sweeper = null }
   if (debounce !== null) { clearTimeout(debounce); debounce = null }
   watcher?.close()

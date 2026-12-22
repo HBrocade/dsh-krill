@@ -29,18 +29,16 @@
  * 改了就坏签名 —— 而且 dsh 一升级就是 `npm install --prefix` 覆盖整棵树，改动全没。
  * 配置文件两样都不沾。
  */
-import { readFileSync, writeFileSync, existsSync, copyFileSync } from 'node:fs'
+import { readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { homedir } from 'node:os'
 import { parseDocument } from 'yaml'
+import {
+  backupWithRetention, dshHome, writeFileAtomic,
+} from '../config/dsh-home.ts'
 import { log } from '../backend/log-ring.ts'
 import type { CatalogApi } from '@shared/ipc'
 
-/** dsh 家目录。`DSH_HOME` 优先 —— 与 dsh 自己的解析顺序保持一致。 */
-export function dshHome(): string {
-  const fromEnv = process.env.DSH_HOME
-  return fromEnv !== undefined && fromEnv !== '' ? fromEnv : join(homedir(), '.dsh')
-}
+export { dshHome }
 
 export function settingsPath(): string { return join(dshHome(), 'settings.yaml') }
 
@@ -149,24 +147,42 @@ export function readRoutes(): RouteConfig[] {
   })
 }
 
+/** 从 `.env` 文件精确读取指定键的值，避免正则注入并剥离引号与行内注释。 */
+export function readDotenv(ref: string): string | null {
+  const dotenv = join(dshHome(), '.env')
+  if (!existsSync(dotenv)) return null
+  try {
+    const text = readFileSync(dotenv, 'utf8')
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim()
+      if (line === '' || line.startsWith('#')) continue
+      const normalized = line.startsWith('export ') ? line.slice('export '.length).trim() : line
+      const eq = normalized.indexOf('=')
+      if (eq <= 0) continue
+      const key = normalized.slice(0, eq).trim()
+      if (key !== ref) continue
+      let val = normalized.slice(eq + 1).trim()
+      if (val === '') return null
+      if ((val.startsWith('"') && val.endsWith('"') && val.length >= 2)
+        || (val.startsWith("'") && val.endsWith("'") && val.length >= 2)) {
+        val = val.slice(1, -1)
+      } else {
+        const hash = val.indexOf('#')
+        if (hash >= 0) val = val.slice(0, hash).trim()
+      }
+      return val === '' ? null : val
+    }
+  } catch { /* 读不动就当没有 */ }
+  return null
+}
+
 /**
  * 这个凭据引用有没有值。
  *
- * 三处都算数，因为 dsh 自己就是这么找的（inherited env > `.credentials.yaml` >
- * `.env`）。**只看键在不在，不读值** —— 判断「配没配 key」用不着知道 key 是什么。
+ * 三处都算数，因为 dsh 自己就是这么找的（inherited env > `.credentials.yaml` > `.env`）。
  */
 export function hasCredential(ref: string | null): boolean {
-  if (ref === null) return false
-  const fromEnv = process.env[ref]
-  if (fromEnv !== undefined && fromEnv !== '') return true
-  if (credentialFromStore(ref) !== null) return true
-  const dotenv = join(dshHome(), '.env')
-  if (existsSync(dotenv)) {
-    try {
-      return new RegExp(`^\\s*(export\\s+)?${ref}\\s*=`, 'm').test(readFileSync(dotenv, 'utf8'))
-    } catch { /* 读不动就当没有；这里的答案只影响要不要去刷这条路线 */ }
-  }
-  return false
+  return readCredential(ref) !== null
 }
 
 /**
@@ -208,7 +224,9 @@ export function readCredential(ref: string | null): string | null {
   if (ref === null) return null
   const fromEnv = process.env[ref]
   if (fromEnv !== undefined && fromEnv !== '') return fromEnv
-  return credentialFromStore(ref)
+  const fromStore = credentialFromStore(ref)
+  if (fromStore !== null) return fromStore
+  return readDotenv(ref)
 }
 
 /**
@@ -265,9 +283,9 @@ export function readOfficialRoute(): OfficialRoute {
   }
 }
 
-/** 写入前先备份。settings.yaml 里还有凭据引用与模型默认值，写坏了 dsh 起不来。 */
+/** 写入前先备份并限份数保留。settings.yaml 里还有凭据引用与模型默认值，写坏了 dsh 起不来。 */
 function backup(path: string): void {
-  if (existsSync(path)) copyFileSync(path, `${path}.bak-catalog-${String(Date.now())}`)
+  backupWithRetention(path, 'bak-catalog')
 }
 
 export interface ExtRoutePlan {
@@ -316,6 +334,9 @@ export function writePlan(plan: WritePlan): { kept: number; added: number } {
   }
   const path = settingsPath()
   const doc = parseDocument(existsSync(path) ? readFileSync(path, 'utf8') : '')
+  if (doc.errors.length > 0) {
+    throw new Error(`settings.yaml 解析失败，未改动：${doc.errors[0]?.message.split('\n')[0] ?? '未知错误'}`)
+  }
   backup(path)
 
   const keep = new Set(plan.ext.map((p) => extRouteId(p.source, p.api)))
@@ -356,7 +377,7 @@ export function writePlan(plan: WritePlan): { kept: number; added: number } {
     log(`模型目录：${plan.source} 保留目录里的 ${String(plan.sourceModels.length)} 个模型`)
   }
 
-  writeFileSync(path, doc.toString(), 'utf8')
+  writeFileAtomic(path, doc.toString())
   return { kept: Array.isArray(plan.sourceModels) ? plan.sourceModels.length : 0, added }
 }
 

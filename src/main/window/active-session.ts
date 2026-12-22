@@ -71,7 +71,10 @@ export function watch(ses: Session, originOf: () => string | null): void {
     callback({})
     try {
       const origin = originOf()
-      if (origin === null || !details.url.startsWith(origin)) return
+      if (origin === null) return
+      let reqOrigin: string
+      try { reqOrigin = new URL(details.url).origin } catch { return }
+      if (reqOrigin !== origin) return
       if (details.method !== 'POST') return
       const parts = details.uploadData
       if (parts === undefined || parts.length === 0) return

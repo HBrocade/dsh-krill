@@ -40,7 +40,11 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
   const controller = new AbortController()
   const timer = setTimeout(() => { controller.abort() }, TIMEOUT_MS)
   try {
-    const res = await fetch(`${base}${PREFIX}${path}`, { ...init, signal: controller.signal })
+    const baseUrlObj = new URL(base)
+    const target = new URL(`${PREFIX}${path}`, baseUrlObj.origin)
+    const tok = baseUrlObj.searchParams.get('token')
+    if (tok !== null) target.searchParams.set('token', tok)
+    const res = await fetch(target, { ...init, signal: controller.signal })
     const text = await res.text()
     if (!res.ok) {
       throw new Error(res.status === 404
@@ -89,21 +93,4 @@ export async function inject(dir: string): Promise<string> {
   })
   if (r.ok === false) throw new Error(r.error ?? r.message ?? '注入失败（注入器未给出原因）')
   return r.message ?? '注入成功'
-}
-
-/**
- * 热卸载。
- *
- * **本项目刻意不用它** —— 实测热卸载会留残留（僵尸工具、webserver 孤儿路由、
- * profile patch 里永久累积的 disabled 条目）。卸载走「标记 + 重启」。
- * 这里保留封装只为诊断用途，正常路径不会调到。
- */
-export async function uninstallHot(match: string): Promise<string> {
-  const r = await call<{ ok?: boolean; message?: string; error?: string }>('/uninstall', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ match }),
-  })
-  if (r.ok === false) throw new Error(r.error ?? r.message ?? '卸载失败')
-  return r.message ?? '已卸载'
 }

@@ -14,6 +14,7 @@ import { listProfiles, readManifest, profilesRoot, runtimeVersion } from '../upd
 import * as injector from './injector.ts'
 import * as patch from './patch.ts'
 import * as corePatch from './core-patch.ts'
+import { bundleInsertIds } from './patch-orphans.ts'
 import { log } from '../backend/log-ring.ts'
 import type { PluginEntry, PluginsState, PluginChannel } from '@shared/ipc'
 
@@ -89,6 +90,21 @@ function entryName(e: injector.InjectorEntry): string | null {
   return null
 }
 
+/** 读取一个 bundle 包的 cordis.patch.yml 中 insert 的 loader id。 */
+function readBundleEntryIds(dir: string | null): string[] {
+  if (dir === null) return []
+  try {
+    const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as {
+      dsh?: { bundle?: { patch?: unknown } }
+    }
+    const p = pkg.dsh?.bundle?.patch
+    if (typeof p !== 'string' || p === '') return []
+    return bundleInsertIds(readFileSync(join(dir, p), 'utf8'))
+  } catch {
+    return []
+  }
+}
+
 export async function collect(): Promise<PluginsState> {
   let injectorAvailable = false
   let injected = new Map<string, injector.InjectorEntry>()
@@ -107,7 +123,6 @@ export async function collect(): Promise<PluginsState> {
   }
 
   const entries: PluginEntry[] = []
-  let restartRequired = false
   const profiles = listProfiles()
   // 体检只针对当前实际在跑的 web profile；其它 profile 的 patch 不在本次范围
   const health = patch.inspect(profiles.includes('web') ? 'web' : (profiles[0] ?? 'web'))
@@ -141,8 +156,10 @@ export async function collect(): Promise<PluginsState> {
         inDeps && hot ? 'both' : hot ? 'injected' : inDeps || inBundles ? 'official' : 'none'
 
       const shortId = name.split('/').pop() ?? name
-      const disabled = disabledIds.has(shortId) || disabledIds.has(name)
-      if (disabled) restartRequired = true
+      const bundleIds = readBundleEntryIds(meta.dir)
+      const disabled = disabledIds.has(shortId)
+        || disabledIds.has(name)
+        || (bundleIds.length > 0 && bundleIds.every((id) => disabledIds.has(id)))
 
       entries.push({
         name,
@@ -184,5 +201,5 @@ export async function collect(): Promise<PluginsState> {
     return d !== 0 ? d : a.name.localeCompare(b.name)
   })
 
-  return { injectorAvailable, restartRequired, entries, patchHealth: health }
+  return { injectorAvailable, restartRequired: false, entries, patchHealth: health }
 }

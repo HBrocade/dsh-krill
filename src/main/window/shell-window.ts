@@ -10,7 +10,9 @@
  */
 import { BaseWindow, WebContentsView, shell, screen } from 'electron'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { log } from '../backend/log-ring.ts'
+import { originOf } from '../backend/ready-url.ts'
 import * as activeSession from './active-session.ts'
 import type { Rect } from '@shared/ipc'
 
@@ -18,6 +20,7 @@ let win: BaseWindow | null = null
 let shellView: WebContentsView | null = null
 let appView: WebContentsView | null = null
 let appUrl: string | null = null
+let appOrigin: string | null = null
 let appVisible = true
 let lastRect: Rect = { x: 0, y: 0, width: 0, height: 0 }
 
@@ -27,17 +30,31 @@ const MIN_HEIGHT = 640
 export function getWindow(): BaseWindow | null { return win }
 export function getShellContents(): Electron.WebContents | null { return shellView?.webContents ?? null }
 
+/** 只允许通过系统浏览器打开 http(s) 协议链接。 */
+function openExternalSafe(url: string): void {
+  try {
+    const parsed = new URL(url)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      log(`拒绝打开非 http(s) 外部链接：${parsed.protocol}`, 'stderr')
+      return
+    }
+    void shell.openExternal(url)
+  } catch {
+    log(`拒绝打开非法外部链接：${url.slice(0, 120)}`, 'stderr')
+  }
+}
+
 /** 外部链接一律交给系统浏览器；站内跳转放行。 */
 function fenceNavigation(view: WebContentsView, isInside: (url: string) => boolean): void {
   view.webContents.setWindowOpenHandler(({ url }) => {
     if (isInside(url)) return { action: 'allow' }
-    void shell.openExternal(url)
+    openExternalSafe(url)
     return { action: 'deny' }
   })
   view.webContents.on('will-navigate', (event, url) => {
     if (isInside(url)) return
     event.preventDefault()
-    void shell.openExternal(url)
+    openExternalSafe(url)
   })
 }
 
@@ -72,14 +89,18 @@ export function createWindow(): BaseWindow {
   win.contentView.addChildView(shellView)
 
   const devUrl = process.env['ELECTRON_RENDERER_URL']
+  const devOrigin = originOf(devUrl ?? null)
+  const rendererHref = pathToFileURL(join(__dirname, '../renderer/index.html')).href
   if (devUrl !== undefined && devUrl !== '') {
     void shellView.webContents.loadURL(devUrl)
   } else {
     void shellView.webContents.loadFile(join(__dirname, '../renderer/index.html'))
   }
   fenceNavigation(shellView, (url) => url.startsWith('devtools://')
-    || (devUrl !== undefined && url.startsWith(devUrl))
-    || url.startsWith('file://'))
+    || (devOrigin !== null && originOf(url) === devOrigin)
+    || url === rendererHref
+    || url.startsWith(`${rendererHref}#`)
+    || url.startsWith(`${rendererHref}?`))
 
   const layout = (): void => {
     if (win === null || win.isDestroyed() || shellView === null) return
@@ -94,15 +115,22 @@ export function createWindow(): BaseWindow {
     win = null
     shellView = null
     appView = null
+    appUrl = null
+    appOrigin = null
   })
 
   return win
 }
 
-/** 把 dsh SPA 挂到窗口上（后端就绪后调用）。重复调用会切到新地址。 */
+/** 把 dsh SPA 挂到窗口上（后端就绪后调用）。同一 URL 已挂载时仅调整矩形，避免误刷丢草稿。 */
 export function attachApp(url: string): void {
   if (win === null || win.isDestroyed()) return
+  if (appView !== null && appUrl === url) {
+    applyAppBounds()
+    return
+  }
   appUrl = url
+  appOrigin = originOf(url)
   if (appView === null) {
     appView = new WebContentsView({
       webPreferences: {
@@ -113,9 +141,9 @@ export function attachApp(url: string): void {
     })
     appView.setBackgroundColor('#0B0E15')
     win.contentView.addChildView(appView)
-    fenceNavigation(appView, (u) => appUrl !== null && u.startsWith(appUrl))
-    // 旁听 SPA 发给后端的 RPC，从中认出它当前打开的是哪个会话
-    activeSession.watch(appView.webContents.session, () => appUrl)
+    fenceNavigation(appView, (u) => appOrigin !== null && originOf(u) === appOrigin)
+    // 旁听 SPA 发给后端的 RPC，从中认出它当前打开的是哪个会话（必须传纯 origin）
+    activeSession.watch(appView.webContents.session, () => appOrigin)
     appView.webContents.on('render-process-gone', (_e, details) => {
       log(`dsh 页面渲染进程异常退出：${JSON.stringify(details)}`, 'stderr')
     })
@@ -131,6 +159,39 @@ export function detachApp(): void {
   appView.webContents.close()
   appView = null
   appUrl = null
+  appOrigin = null
+}
+
+/** 等待 dsh SPA 页面完成首次加载（供 `--smoke-test` 验证避免假阳性）。 */
+export function waitAppLoaded(timeoutMs = 15_000): Promise<void> {
+  if (appView === null) return Promise.reject(new Error('dsh 页面 view 尚未创建'))
+  const wc = appView.webContents
+  if (!wc.isLoading() && wc.getURL() !== '') return Promise.resolve()
+  return new Promise<void>((resolve, reject) => {
+    const cleanup = (): void => {
+      clearTimeout(timer)
+      wc.removeListener('did-finish-load', onLoad)
+      wc.removeListener('did-fail-load', onFail)
+      wc.removeListener('render-process-gone', onGone)
+    }
+    const onLoad = (): void => { cleanup(); resolve() }
+    const onFail = (_e: unknown, code: number, desc: string, _url: string, isMainFrame: boolean): void => {
+      if (!isMainFrame) return
+      cleanup()
+      reject(new Error(`dsh 页面加载失败（${String(code)}）：${desc}`))
+    }
+    const onGone = (_e: unknown, details: Electron.RenderProcessGoneDetails): void => {
+      cleanup()
+      reject(new Error(`dsh 渲染进程异常退出：${details.reason}`))
+    }
+    const timer = setTimeout(() => {
+      cleanup()
+      reject(new Error(`等待 dsh 页面加载超时（${String(timeoutMs / 1000)}s）`))
+    }, timeoutMs)
+    wc.on('did-finish-load', onLoad)
+    wc.on('did-fail-load', onFail)
+    wc.on('render-process-gone', onGone)
+  })
 }
 
 function applyAppBounds(): void {

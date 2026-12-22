@@ -10,17 +10,17 @@
  * 而正确答案（本机装了哪些、哪些能识图）只有 Ollama 知道。让人对着这条报错去
  * 手改 YAML，等于要他自己去猜一个字符串。
  */
-import { readFileSync, writeFileSync, existsSync, copyFileSync } from 'node:fs'
+import { readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { homedir } from 'node:os'
 import { parseDocument } from 'yaml'
+import { backupWithRetention, dshHome, writeFileAtomic } from '../config/dsh-home.ts'
 import { log } from '../backend/log-ring.ts'
 import type { VisionConfig, VisionState, VisionModel } from '@shared/ipc'
 
 const OLLAMA = 'http://127.0.0.1:11434'
 
 function settingsPath(): string {
-  return join(homedir(), '.dsh', 'settings.yaml')
+  return join(dshHome(), 'settings.yaml')
 }
 
 /** 读 `vision:` 段；文件不存在或没有该段时给出 mod 的默认值。 */
@@ -51,12 +51,15 @@ export function writeConfig(next: VisionConfig): void {
   const path = settingsPath()
   const text = existsSync(path) ? readFileSync(path, 'utf8') : ''
   const doc = parseDocument(text)
-  if (existsSync(path)) copyFileSync(path, `${path}.bak-${String(Date.now())}`)
+  if (doc.errors.length > 0) {
+    throw new Error(`settings.yaml 解析失败，未改动：${doc.errors[0]?.message.split('\n')[0] ?? '未知错误'}`)
+  }
+  backupWithRetention(path, 'bak')
 
   doc.setIn(['vision', 'enabled'], next.enabled)
   doc.setIn(['vision', 'provider'], next.provider)
   doc.setIn(['vision', 'model'], next.model)
-  writeFileSync(path, doc.toString(), 'utf8')
+  writeFileAtomic(path, doc.toString())
   log(`识图配置已写入：enabled=${String(next.enabled)} provider=${next.provider} model=${next.model}`)
 }
 

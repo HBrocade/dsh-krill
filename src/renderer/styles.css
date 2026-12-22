@@ -175,7 +175,7 @@ body {
 .npm-net-row > input {
   flex: 1; min-width: 0; padding: 5px 9px; font-size: 12.5px;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  color: var(--fg); background: var(--bg-sunken);
+  color: var(--text); background: var(--bg-sunken);
   border: 1px solid var(--line); border-radius: 6px;
 }
 .npm-net-foot { display: flex; align-items: flex-start; gap: 11px; margin-top: 9px; }
@@ -343,7 +343,6 @@ body {
 }
 .tb-notes-lead { color: var(--text-dim); margin-bottom: 2px; }
 
-.btn-sm { padding: 3px 9px; font-size: 12px; }
 .usage-card { border: 1px solid var(--line); border-radius: 9px; padding: 10px 11px; }
 .usage-model-name {
   font-size: 12px; margin-bottom: 6px;

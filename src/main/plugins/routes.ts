@@ -5,8 +5,9 @@
  * 备份、写文件、记日志。装的时候在通道安装**之后**调 —— 通道装失败就不该
  * 留下半套配置；卸的时候和代码级补丁一起撤。
  */
-import { readFileSync, writeFileSync, existsSync, copyFileSync } from 'node:fs'
+import { readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
+import { backupWithRetention, writeFileAtomic } from '../config/dsh-home.ts'
 import { log } from '../backend/log-ring.ts'
 import { settingsPath } from '../catalog/settings.ts'
 import { readRouteDecls, mergeRouteDecls, removeRouteDecls, type RouteDecl } from './route-decls.ts'
@@ -27,7 +28,7 @@ function declsOf(pluginDir: string): RouteDecl[] {
 
 /** 写之前备份。settings.yaml 里还有凭据引用与模型默认值，写坏了 dsh 起不来。 */
 function backup(path: string): void {
-  if (existsSync(path)) copyFileSync(path, `${path}.bak-routes-${String(Date.now())}`)
+  backupWithRetention(path, 'bak-routes')
 }
 
 function report(out: readonly RouteOutcome[], onOutput?: (line: string) => void): void {
@@ -46,7 +47,7 @@ export function apply(pluginDir: string, onOutput?: (line: string) => void): Rou
   const r = mergeRouteDecls(before, decls)
   if (r.added.length > 0) {
     backup(path)
-    writeFileSync(path, r.text, 'utf8')
+    writeFileAtomic(path, r.text)
   }
   const out: RouteOutcome[] = [
     ...r.added.map((id) => ({ id, ok: true, detail: '已写入 settings.yaml，重启后端后可选' })),
@@ -67,7 +68,7 @@ export function revert(pluginDir: string, onOutput?: (line: string) => void): Ro
   const r = removeRouteDecls(readFileSync(path, 'utf8'), decls.map((d) => d.id))
   if (r.removed.length > 0) {
     backup(path)
-    writeFileSync(path, r.text, 'utf8')
+    writeFileAtomic(path, r.text)
   }
   const removed = new Set(r.removed)
   const out = decls.map((d) => ({

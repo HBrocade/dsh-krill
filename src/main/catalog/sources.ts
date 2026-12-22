@@ -15,6 +15,7 @@
 import { app } from 'electron'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { writeFileAtomic } from '../config/dsh-home.ts'
 import { providerIdForHost } from './infer.ts'
 import type { CatalogApi } from '@shared/ipc'
 
@@ -118,7 +119,7 @@ function readProbeCache(): ProbeCache {
 function writeProbeCache(cache: ProbeCache): void {
   try {
     mkdirSync(dirname(probeCachePath()), { recursive: true })
-    writeFileSync(probeCachePath(), JSON.stringify(cache), 'utf8')
+    writeFileAtomic(probeCachePath(), JSON.stringify(cache))
   } catch { /* 缓存写不了只是下次多打几发，不该让检查失败 */ }
 }
 
@@ -336,11 +337,16 @@ export async function probeModels(
   force: boolean,
   headers: Readonly<Record<string, string>> = {},
 ): Promise<Map<string, ProbeResult>> {
-  const cache = force ? {} : readProbeCache()
+  const keyOf = (it: { baseUrl: string; api: CatalogApi; model: string }): string =>
+    `${provider}|${it.api}|${it.baseUrl.replace(/\/+$/, '')}|${it.model}`
+
+  const initialCache = readProbeCache()
   const out = new Map<string, ProbeResult>()
+  const updates: ProbeCache = {}
   const todo: typeof items = items.filter((it) => {
-    const hit = cache[`${provider}/${it.model}`]
-    if (hit !== undefined && Date.now() - hit.at < PROBE_TTL_MS) {
+    if (force) return true
+    const hit = initialCache[keyOf(it)]
+    if (hit !== undefined && Date.now() - hit.at < PROBE_TTL_MS && hit.verdict !== 'unknown') {
       out.set(it.model, { verdict: hit.verdict, detail: hit.detail })
       return false
     }
@@ -354,11 +360,18 @@ export async function probeModels(
       if (it === undefined) return
       const r = await probeOnce({ ...it, apiKey, headers })
       out.set(it.model, r)
-      cache[`${provider}/${it.model}`] = { at: Date.now(), verdict: r.verdict, detail: r.detail }
+      // unknown（超时/网络/429 临时限流）不写入长缓存，避免误判 6 小时
+      if (r.verdict !== 'unknown') {
+        updates[keyOf(it)] = { at: Date.now(), verdict: r.verdict, detail: r.detail }
+      }
     }
   })
   await Promise.all(workers)
-  if (todo.length > 0) writeProbeCache(cache)
+  if (Object.keys(updates).length > 0) {
+    // 写盘前重读最新缓存并增量合并，防止多路线并行探测互相覆盖
+    const merged: ProbeCache = { ...readProbeCache(), ...updates }
+    writeProbeCache(merged)
+  }
   return out
 }
 
@@ -385,11 +398,16 @@ async function probeOnce(
     return { verdict: 'ok', detail: null }
   }
 
+  const detail = errorMessage(withTools.body)
+  // 鉴权失败或临时限流/网关错误不需要再补打第二次不带工具的探测
+  if (withTools.status === 401 || withTools.status === 403) return { verdict: 'forbidden', detail }
+  if (withTools.status === 429 || withTools.status === 502 || withTools.status === 504) {
+    return { verdict: 'unknown', detail }
+  }
+
   let plain
   try { plain = await send(false) } catch { plain = null }
-  const detail = errorMessage(withTools.body)
   if (plain !== null && plain.ok) return { verdict: 'no-tools', detail }
-  if (withTools.status === 401 || withTools.status === 403) return { verdict: 'forbidden', detail }
   if (withTools.status >= 400) return { verdict: 'unavailable', detail }
   return { verdict: 'unknown', detail }
 }

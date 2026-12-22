@@ -16,6 +16,8 @@
  */
 import { createInterface } from 'node:readline'
 import { readFileSync } from 'node:fs'
+import { request as httpRequest } from 'node:http'
+import { request as httpsRequest } from 'node:https'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -88,6 +90,7 @@ const TOOLS = [
         cwd: { type: 'string', description: '仓库目录绝对路径' },
         ref: { type: 'string', description: 'git ref，缺省 HEAD；仅在没传 diff 时使用' },
         focus: { type: 'string', description: '希望重点关注的方面' },
+        timeoutMs: { type: 'number', description: '超时毫秒数，省略用桥接配置的默认值' },
       },
     },
   },
@@ -119,18 +122,40 @@ function buildReviewPrompt({ diff, ref, focus }) {
   return parts.join('\n')
 }
 
+/**
+ * 调用本地桥接 HTTP 接口。
+ * 刻意不用 Node 内置 `fetch`：其底层 Undici 默认 headersTimeout 为 300s，
+ * 会把桥接允许的 900s 长审查任务提前掐断。
+ */
 async function callBridge(path, body) {
   // 每次调用重新解析 —— Krill 重启换了端口或轮换了 token，这里立刻跟上
   const { endpoint, token } = resolveTarget()
-  const res = await fetch(`${endpoint}${path}`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-    body: JSON.stringify(body),
+  const url = new URL(path, endpoint)
+  const payload = JSON.stringify(body)
+  const requester = url.protocol === 'https:' ? httpsRequest : httpRequest
+  const { status, text } = await new Promise((resolve, reject) => {
+    const req = requester(url, {
+      method: 'POST',
+      timeout: 0,
+      headers: {
+        'content-type': 'application/json',
+        'content-length': Buffer.byteLength(payload),
+        authorization: `Bearer ${token}`,
+      },
+    }, (res) => {
+      const chunks = []
+      res.on('data', (c) => { chunks.push(c) })
+      res.on('end', () => {
+        resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8') })
+      })
+      res.on('error', reject)
+    })
+    req.on('error', reject)
+    req.end(payload)
   })
-  const text = await res.text()
   let parsed
   try { parsed = JSON.parse(text) } catch { throw new Error(`桥接返回的不是 JSON：${text.slice(0, 300)}`) }
-  if (!res.ok) throw new Error(parsed.error ?? `桥接返回 HTTP ${res.status}`)
+  if (status < 200 || status >= 300) throw new Error(parsed.error ?? `桥接返回 HTTP ${status}`)
   return parsed
 }
 
@@ -183,7 +208,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     if (name === 'dsh_ask') {
       payload = { prompt: args.prompt, cwd: args.cwd, timeoutMs: args.timeoutMs }
     } else if (name === 'dsh_review') {
-      payload = { prompt: buildReviewPrompt(args), cwd: args.cwd }
+      payload = { prompt: buildReviewPrompt(args), cwd: args.cwd, timeoutMs: args.timeoutMs }
     } else {
       fail(id, `未知工具：${String(name)}`); return
     }

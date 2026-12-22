@@ -12,6 +12,7 @@
  * 三个模型、三类 token，单价表是我们唯一维护不住的东西 —— 它会在我们不知情时过期，
  * 然后给出一个看起来精确的错数字。金额用余额差另算，那个一分钱都不会错。
  */
+import { statSync } from 'node:fs'
 import { readEventsFrom, listSessions, type SessionEvent, type SessionFile } from './session-log.ts'
 import type { ModelUsage, SessionUsage } from '@shared/ipc'
 
@@ -146,30 +147,51 @@ export function recent(limit = 8): SessionUsage[] {
   return listSessions().slice(0, limit).map(projectSession)
 }
 
+const pathIndex = new Map<string, SessionFile>()
+
 /**
- * 按 id 找会话文件。
+ * 按 id 找会话文件（命中路径缓存时仅做一次 statSync，避免每次全盘遍历 sessions 目录）。
  *
  * 目录名有两种写法并存：新的是 `session-<uuid>`（和 RPC 里的 sessionId 一致），
  * 老会话是裸 `<uuid>`。两种都认，否则老对话会显示成「没有用量记录」。
  */
 export function findById(sessionId: string): SessionFile | null {
   const bare = sessionId.startsWith('session-') ? sessionId.slice('session-'.length) : sessionId
-  return listSessions().find((f) => f.id === sessionId || f.id === bare) ?? null
+  const cached = pathIndex.get(sessionId) ?? pathIndex.get(bare)
+  if (cached !== undefined) {
+    try {
+      const st = statSync(cached.path)
+      return { ...cached, mtimeMs: st.mtimeMs, sizeBytes: st.size }
+    } catch {
+      pathIndex.delete(sessionId)
+      pathIndex.delete(bare)
+    }
+  }
+  const hit = listSessions().find((f) => f.id === sessionId || f.id === bare) ?? null
+  if (hit !== null) {
+    pathIndex.set(hit.id, hit)
+    pathIndex.set(sessionId, hit)
+  }
+  return hit
 }
 
 /**
- * 丢掉已经不存在的会话的累加状态。
+ * 丢掉已经不存在的会话的累加状态与路径缓存。
  *
  * `accumulated` 是按文件路径攒的，会话被删掉后那份状态没人再用，却一直占着
  * 内存 —— 一个大会话的 byModel 加上已消费位置，攒几十个就不小了。
  */
 export function pruneAccumulated(): number {
-  const alive = new Set(listSessions().map((f) => f.path))
+  const aliveFiles = listSessions()
+  const alive = new Set(aliveFiles.map((f) => f.path))
   let removed = 0
   for (const path of [...accumulated.keys()]) {
     if (alive.has(path)) continue
     accumulated.delete(path)
     removed += 1
+  }
+  for (const [key, file] of [...pathIndex.entries()]) {
+    if (!alive.has(file.path)) pathIndex.delete(key)
   }
   return removed
 }

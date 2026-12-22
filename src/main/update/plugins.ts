@@ -6,16 +6,15 @@
  * 在 registry 上查不到，查了只会得到一堆 404 噪声，直接跳过。
  */
 import { readFileSync, readdirSync, existsSync } from 'node:fs'
-import { join } from 'node:path'
-import { homedir } from 'node:os'
+import { join, dirname, resolve as resolvePath } from 'node:path'
+import { dshHome } from '../config/dsh-home.ts'
 import { fetchManyLatest } from './registry.ts'
 import { isUpgrade } from '@shared/semver'
 import type { PluginUpdate, PluginSource } from '@shared/ipc'
 import { locateDsh } from '../backend/locate.ts'
-import { dirname, resolve as resolvePath } from 'node:path'
 
 export function profilesRoot(): string {
-  return join(homedir(), '.dsh', 'profiles')
+  return join(dshHome(), 'profiles')
 }
 
 /** 列出所有 profile 名（目录里有 package.json 才算）。 */
