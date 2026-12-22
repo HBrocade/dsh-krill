@@ -11,9 +11,10 @@
  *
  * 所以这里一律「解析 → 改结构 → 整份写回」，绝不做文本追加。
  */
-import { readFileSync, writeFileSync, existsSync, copyFileSync, readdirSync } from 'node:fs'
+import { readFileSync, existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { parse, parseDocument, stringify } from 'yaml'
+import { backupWithRetention, writeFileAtomic } from '../config/dsh-home.ts'
 import { profilesRoot, readManifest } from '../update/plugins.ts'
 import { log } from '../backend/log-ring.ts'
 import { bundleInsertIds, orphanDisabledIds } from './patch-orphans.ts'
@@ -182,20 +183,30 @@ export function heal(profile: string): PatchHealth {
   const entries = read(profile)
   const seen = new Set<string>()
   const orphan = new Set(before.orphanDisabled)
-  const kept = entries.filter((e) => {
-    const id = typeof e.id === 'string' ? e.id : null
-    if (id !== null && e.disabled === true && orphan.has(id)) return false
-    if (id === null) return true
-    if (seen.has(id)) return false
-    seen.add(id)
-    return true
-  })
+  // 递归清理顶层与 insert 嵌套层里的重复 id 和孤儿 disabled
+  const dedupe = (rows: readonly PatchEntry[]): PatchEntry[] => {
+    const out: PatchEntry[] = []
+    for (const e of rows) {
+      const id = typeof e.id === 'string' ? e.id : null
+      if (id !== null && e.disabled === true && orphan.has(id)) continue
+      if (id !== null) {
+        if (seen.has(id)) continue
+        seen.add(id)
+      }
+      if (Array.isArray(e.insert)) {
+        out.push({ ...e, insert: dedupe(e.insert) })
+      } else {
+        out.push(e)
+      }
+    }
+    return out
+  }
+  const kept = dedupe(entries)
 
-  const backup = `${file}.bak-${String(Date.now())}`
-  if (existsSync(file)) copyFileSync(file, backup)
+  const backup = backupWithRetention(file, 'bak-patch')
   // 空列表要写成 `[]`（官方初始形式），不能写成空文件
-  writeFileSync(file, kept.length === 0 ? '[]\n' : stringify(kept), 'utf8')
+  writeFileAtomic(file, kept.length === 0 ? '[]\n' : stringify(kept))
   log(`patch 体检修复 ${profile}：去重 ${before.duplicateIds.length} 个 id，`
-    + `清理 ${before.orphanDisabled.length} 个孤儿 disabled，备份于 ${backup}`)
+    + `清理 ${before.orphanDisabled.length} 个孤儿 disabled，备份于 ${backup ?? '（无原文件）'}`)
   return inspect(profile)
 }

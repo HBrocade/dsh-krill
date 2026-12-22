@@ -69,6 +69,7 @@ let report: CatalogReport = empty
  * 读到写之前的状态，看着像写入没生效。实测就踩到了这个。
  */
 let inFlight: Promise<CatalogReport> | null = null
+let inFlightForce = false
 const listeners = new Set<(r: CatalogReport) => void>()
 
 export function getReport(): CatalogReport { return structuredClone(report) }
@@ -251,8 +252,11 @@ async function inspectRoute(
   // 逐个实测。`GET /models` 列的是网关知道的型号，不是现在跑得通的型号 ——
   // 不问一遍就往列表里放，等于把「聊到一半报 network_error」留给用户去撞。
   // 已经补进配置的一并测：坏掉的那个往往正是当初补进去的，得能当场指出来。
+  // 自定义路线跨协议模型使用 extBaseUrlFor 推端点，避免无 models.dev 时跳过探测或误探上游
   const endpoint = (api: CatalogApi): string | null =>
-    siblingBaseUrl(models, api) ?? fallbackBaseUrl(dev?.api ?? null, api)
+    custom
+      ? (route.baseURL === null ? null : extBaseUrlFor(route.baseURL, api))
+      : siblingBaseUrl(models, api) ?? fallbackBaseUrl(dev?.api ?? null, api)
   const targets = [...base.declared, ...candidates].flatMap((m) => {
     const baseUrl = endpoint(m.api)
     return baseUrl === null ? [] : [{ model: m.id, api: m.api, baseUrl }]
@@ -299,10 +303,23 @@ function declaredByRoute(): Map<string, CatalogModelRef[]> {
 }
 
 export function refresh(options: { force?: boolean } = {}): Promise<CatalogReport> {
-  if (inFlight !== null) return inFlight
-  const run = runRefresh(options)
+  const force = options.force ?? false
+  if (inFlight !== null) {
+    // 若用户请求强制刷新而当前进行中的是非强制检查，等它结束再强刷一轮
+    if (force && !inFlightForce) {
+      return inFlight.catch(() => {}).then(() => refresh({ force: true }))
+    }
+    return inFlight
+  }
+  inFlightForce = force
+  const run = runRefresh({ force })
   inFlight = run
-  return run.finally(() => { inFlight = null })
+  return run.finally(() => {
+    if (inFlight === run) {
+      inFlight = null
+      inFlightForce = false
+    }
+  })
 }
 
 async function runRefresh(options: { force?: boolean }): Promise<CatalogReport> {
@@ -446,8 +463,8 @@ export async function apply(args: { routeId: string; modelIds: string[] }): Prom
   }
 
   const { added } = writePlan({ source: args.routeId, sourceModels, ext })
-  // 等复查跑完再返回：界面拿到的提示语和随后推过去的报告出自同一次读盘，
-  // 不会出现「提示说写了 15 个、列表还是写之前的样子」
+  // 若恰有旧一轮刷新在飞，等它收尾后再重新读盘刷新，避免返回写入前的旧快照
+  if (inFlight !== null) await inFlight.catch(() => {})
   await refresh()
   return (custom ? sourceList.length : keptCatalog.length) + added
 }
@@ -462,6 +479,7 @@ export async function clear(args: { routeId: string }): Promise<number> {
   const custom = cat === null || !installed.hasProvider(cat, args.routeId)
   const before = readRoutes().filter((r) => r.extOf === args.routeId)
   writePlan({ source: args.routeId, sourceModels: custom ? 'keep' : null, ext: [] })
+  if (inFlight !== null) await inFlight.catch(() => {})
   await refresh()
   return before.reduce((n, r) => n + r.modelIds.length, 0)
 }
@@ -478,6 +496,7 @@ export interface ChatRoute {
   apiKeyEnv: string | null
   hasKey: boolean
   baseUrl: string
+  headers: Record<string, string>
   models: string[]
 }
 
@@ -499,6 +518,7 @@ export function chatRoutes(): ChatRoute[] {
     apiKeyEnv: official.apiKeyEnv,
     hasKey: hasCredential(official.apiKeyEnv),
     baseUrl: official.baseURL,
+    headers: {},
     models: official.modelIds,
   }]
   for (const route of readRoutes()) {
@@ -513,6 +533,7 @@ export function chatRoutes(): ChatRoute[] {
       apiKeyEnv: route.apiKeyEnv,
       hasKey: hasCredential(route.apiKeyEnv),
       baseUrl,
+      headers: { ...route.headers },
       models: [...ids].sort((a, b) => a.localeCompare(b)),
     })
   }

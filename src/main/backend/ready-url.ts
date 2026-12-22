@@ -43,3 +43,18 @@ export function parseReadyUrl(line: string): string | null {
 export function isReadyStatus(code: number | undefined): boolean {
   return code !== undefined && code >= 200 && code < 400
 }
+
+/**
+ * 从可能带 query token 的完整就绪 URL 中提取纯 origin。
+ *
+ * 注入器请求、活跃会话 RPC 旁听、SPA 站内导航判断都必须基于 origin 比较，
+ * 直接拿带 `?token=...` 的字符串做拼接或 `startsWith` 会全部失灵。
+ */
+export function originOf(url: string | null): string | null {
+  if (url === null || url === '') return null
+  try {
+    return new URL(url).origin
+  } catch {
+    return null
+  }
+}

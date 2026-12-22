@@ -19,7 +19,7 @@
  */
 import { spawnSync } from 'node:child_process'
 import {
-  readFileSync, writeFileSync, readdirSync, existsSync, mkdirSync, copyFileSync, statSync,
+  readFileSync, writeFileSync, readdirSync, existsSync, mkdirSync, copyFileSync, statSync, rmSync,
 } from 'node:fs'
 import { join, basename } from 'node:path'
 
@@ -73,6 +73,7 @@ if (decls.length === 0) {
 const srcMap = sourcePackageMap(SOURCE)
 let target = null
 let failed = 0
+const stagedPatches = []
 
 console.log('=== 生成补丁 ===')
 for (const d of decls) {
@@ -95,8 +96,6 @@ for (const d of decls) {
   const r = spawnSync('diff', ['-u', '--label', `a/${rel}`, '--label', `b/${rel}`, stockFile, builtFile],
     { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
   if (r.status === 0) {
-    // 踩过：先给运行时打了补丁再来生成，--stock 就不再是 stock，两边自然一样。
-    // 这个提示要把两种可能都说出来，否则会照着「没构建」的方向白查半天。
     console.error(`  ✗ ${d.package}：两份产物完全相同。要么源码仓库没构建，`
       + '要么 --stock 指向的运行时已经打过补丁了 —— 它必须是干净的发布版')
     failed += 1
@@ -109,33 +108,14 @@ for (const d of decls) {
   }
 
   const out = join(PACK, d.file)
-  mkdirSync(join(out, '..'), { recursive: true })
-  writeFileSync(out, r.stdout, 'utf8')
   const lines = r.stdout.split('\n').filter((l) => /^[+-][^+-]/.test(l)).length
   const v = stockVersion(d.package)
   if (v !== null) target = v
-  console.log(`  ✓ ${d.package} → ${d.file}（${lines} 行改动，针对 ${v ?? '未知版本'}）`)
+  stagedPatches.push({ pkg: d.package, file: d.file, out, content: r.stdout, lines, v })
 }
 
-if (failed > 0) {
-  console.error(`\n${failed} 个补丁没生成，中止 —— 半套补丁比没有更危险`)
-  process.exit(1)
-}
-
-// 版本声明跟着一起更新，否则装的时候会拿旧版本号去比范围
-if (target !== null) {
-  for (const d of packManifest.krill.corePatches) {
-    d.authoredFor = target
-    // 不写 appliesTo：插件不锁 dsh 版本。范围声明只会让「本来贴得上」的升级
-    // 被提前拒绝，而贴不贴得上只有 patch 自己知道。
-    delete d.appliesTo
-  }
-  writeFileSync(packManifestPath, `${JSON.stringify(packManifest, null, 2)}\n`, 'utf8')
-  console.log(`\n=== 版本声明已更新为 ${target} ===`)
-}
-
-// 子包产物：mod 里装的是构建好的 lib/，源码一变就得跟着换
-console.log('\n=== 同步子包产物 ===')
+// 子包产物先做完整校验，收集后再统一写入，防止失败留下混合产物
+const stagedSubs = []
 const subs = join(PACK, 'packages')
 for (const name of existsSync(subs) ? readdirSync(subs) : []) {
   const subDir = join(subs, name)
@@ -153,19 +133,53 @@ for (const name of existsSync(subs) ? readdirSync(subs) : []) {
     failed += 1
     continue
   }
-  const dstLib = join(subDir, 'lib')
-  mkdirSync(dstLib, { recursive: true })
-  let n = 0
+  const files = []
   for (const f of readdirSync(srcLib)) {
-    // tsbuildinfo 是构建缓存、types 是目录，都不该进 mod
     if (f.endsWith('.tsbuildinfo')) continue
     const s = join(srcLib, f)
     try { if (statSync(s).isDirectory()) continue } catch { continue }
-    copyFileSync(s, join(dstLib, f))
-    n += 1
+    files.push({ src: s, name: f })
   }
-  console.log(`  ✓ ${subName} ← ${basename(srcDir)}/lib（${n} 个文件）`)
+  stagedSubs.push({ subName, srcBase: basename(srcDir), dstLib: join(subDir, 'lib'), files })
 }
 
-if (failed > 0) process.exit(1)
+if (failed > 0) {
+  console.error(`\n${failed} 项检查未通过，中止 —— 未改动任何补丁或子包产物`)
+  process.exit(1)
+}
+
+for (const p of stagedPatches) {
+  mkdirSync(join(p.out, '..'), { recursive: true })
+  writeFileSync(p.out, p.content, 'utf8')
+  console.log(`  ✓ ${p.pkg} → ${p.file}（${p.lines} 行改动，针对 ${p.v ?? '未知版本'}）`)
+}
+
+// 版本声明跟着一起更新，否则装的时候会拿旧版本号去比范围
+if (target !== null) {
+  for (const d of packManifest.krill.corePatches) {
+    d.authoredFor = target
+    delete d.appliesTo
+  }
+  writeFileSync(packManifestPath, `${JSON.stringify(packManifest, null, 2)}\n`, 'utf8')
+  console.log(`\n=== 版本声明已更新为 ${target} ===`)
+}
+
+console.log('\n=== 同步子包产物 ===')
+for (const sub of stagedSubs) {
+  const tmpLib = `${sub.dstLib}.tmp-${Date.now()}`
+  rmSync(tmpLib, { recursive: true, force: true })
+  mkdirSync(tmpLib, { recursive: true })
+  for (const f of sub.files) {
+    copyFileSync(f.src, join(tmpLib, f.name))
+  }
+  rmSync(sub.dstLib, { recursive: true, force: true })
+  mkdirSync(join(sub.dstLib, '..'), { recursive: true })
+  for (const f of sub.files) {
+    mkdirSync(sub.dstLib, { recursive: true })
+    copyFileSync(join(tmpLib, f.name), join(sub.dstLib, f.name))
+  }
+  rmSync(tmpLib, { recursive: true, force: true })
+  console.log(`  ✓ ${sub.subName} ← ${sub.srcBase}/lib（${sub.files.length} 个文件）`)
+}
+
 console.log('\n完成。接下来：node scripts/pack-mod.mjs 重新打包，再重装 mod。')

@@ -9,9 +9,12 @@
  * 边缘不做硬切：落在过渡带里的像素按亮度给部分 alpha，这样放大后边缘不会有锯齿。
  */
 import sharp from 'sharp'
-import { writeFileSync } from 'node:fs'
 
 const [src, out] = process.argv.slice(2)
+if (!src || !out) {
+  console.error('用法：node scripts/cutout.mjs <源图> <输出 png>')
+  process.exit(2)
+}
 
 /** 洪水填充能穿过的亮度下限：白底 252、米色底 ~245 都在其上，鲸鱼体色远在其下 */
 const FLOOD_MIN = 170
@@ -64,6 +67,10 @@ for (let p = 0; p < W * H; p += 1) {
   }
 }
 
+if (maxX < minX || maxY < minY) {
+  console.error('抠图失败：未检测到非背景主体像素')
+  process.exit(1)
+}
 const bw = maxX - minX + 1, bh = maxY - minY + 1
 await sharp(Buffer.from(data), { raw: { width: W, height: H, channels: C } })
   .extract({ left: minX, top: minY, width: bw, height: bh })

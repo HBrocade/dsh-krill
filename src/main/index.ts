@@ -8,7 +8,7 @@ import { log, openLog, closeLog, tail, onLine, logDir } from './backend/log-ring
 import * as backend from './backend/supervisor.ts'
 import {
   createWindow, attachApp, detachApp, setAppBounds, setAppVisible,
-  reloadApp, focusWindow, getShellContents, getWindow, captureViews,
+  reloadApp, focusWindow, getShellContents, getWindow, captureViews, waitAppLoaded,
 } from './window/shell-window.ts'
 import { createTray, refreshTray, setUpdateReport } from './window/tray.ts'
 import * as updates from './update/index.ts'
@@ -41,11 +41,18 @@ const PANEL = process.argv.find((a) => a.startsWith('--panel='))?.slice('--panel
 /** --capture-delay=<毫秒>：抓图前等多久，等异步数据（如更新检查）落地 */
 const CAPTURE_DELAY = Number(process.argv.find((a) => a.startsWith('--capture-delay='))?.slice('--capture-delay='.length) ?? '3000')
 
+function openMainWindow(): void {
+  createWindow()
+  const s = backend.getStatus()
+  if (s.url !== null) attachApp(s.url)
+  focusWindow()
+}
+
 // ─── 单实例 ──────────────────────────────────────────────────────────────────
 if (!app.requestSingleInstanceLock()) {
   app.quit()
 } else {
-  app.on('second-instance', () => { createWindow(); focusWindow() })
+  app.on('second-instance', openMainWindow)
   void main()
 }
 
@@ -105,7 +112,7 @@ function registerIpc(): void {
   ipcMain.handle('usage:refresh', () => guard(() => usage.refresh()))
   ipcMain.handle('env:check', () => envCheck.inspect())
   ipcMain.handle('env:installNode', () => guard(() => installNode((line) => {
-    getShellContents()?.send('log:line', { at: Date.now(), stream: 'app', text: line })
+    log(line, 'app')
   })))
   ipcMain.handle('env:removeNode', () => guard(() => { removeNode() }))
   ipcMain.handle('update:npmConfig', () => {
@@ -126,8 +133,9 @@ function registerIpc(): void {
   ipcMain.handle('plugins:refresh', () => guard(() => plugins.refresh()))
   ipcMain.handle('plugins:install', (_e, a: { spec: string; channel: 'injected' | 'official' }) =>
     guard(() => plugins.install(a)))
-  ipcMain.handle('plugins:uninstall', (_e, a: { name: string }) => guard(() => plugins.uninstall(a)))
-  ipcMain.handle('plugins:setDisabled', (_e, a: { name: string; disabled: boolean }) =>
+  ipcMain.handle('plugins:uninstall', (_e, a: { name: string; profile?: string }) =>
+    guard(() => plugins.uninstall(a)))
+  ipcMain.handle('plugins:setDisabled', (_e, a: { name: string; disabled: boolean; profile?: string }) =>
     guard(() => plugins.setDisabled(a)))
   ipcMain.handle('plugins:patchDoctor', (_e, a: { fix: boolean }) => guard(() => plugins.patchDoctor(a)))
 
@@ -186,10 +194,15 @@ async function main(): Promise<void> {
   createWindow()
   createTray()
 
-  // 后端状态与日志实时推给外壳
+  // 后端状态与日志实时推给外壳；ready 时统一重挂 SPA 并刷新插件清单
   backend.onStatus((s) => {
     getShellContents()?.send('backend:changed', s)
     refreshTray()
+    if (s.phase === 'ready' && s.url !== null) {
+      if (getWindow() !== null) attachApp(s.url)
+      plugins.onBackendRestarted()
+      void plugins.refresh()
+    }
   })
   onLine((line) => { getShellContents()?.send('log:line', line) })
 
@@ -217,21 +230,20 @@ async function main(): Promise<void> {
     // 默认应该关闭的接口
     if (DEV_BRIDGE) bridge.forceEnable()
     void bridge.start().then((s) => {
-      log(`DEV_BRIDGE_READY port=${String(s.port)} token=${s.token}`)
+      log(`桥接接口已就绪：http://127.0.0.1:${String(s.port)}`)
     }).catch((e: unknown) => {
       log(`桥接接口自动启动失败：${e instanceof Error ? e.message : String(e)}`, 'stderr')
     })
   }
-  // 后端就绪后才有注入器可探；每次后端状态变 ready 都重新收一次清单
-  backend.onStatus((st) => { if (st.phase === 'ready') void plugins.refresh() })
 
   try {
     const url = await backend.start()
     log(`后端就绪：${url}`)
     attachApp(url)
     if (SMOKE) {
-      log('SMOKE_TEST_PASS：后端就绪且窗口已装配')
-      setTimeout(() => app.quit(), 2_000)
+      await waitAppLoaded(15_000)
+      log('SMOKE_TEST_PASS：后端就绪且页面加载完成')
+      setTimeout(() => app.quit(), 1_000)
     }
     if (DEV_INSTALL !== null) {
       setTimeout(() => {
@@ -281,9 +293,8 @@ async function main(): Promise<void> {
 
   app.on('activate', () => {
     if (getWindow() === null && BrowserWindow.getAllWindows().length === 0) {
-      createWindow()
-      const s = backend.getStatus()
-      if (s.url !== null) attachApp(s.url)
+      openMainWindow()
+      return
     }
     focusWindow()
   })
@@ -291,7 +302,7 @@ async function main(): Promise<void> {
 
 app.on('before-quit', () => {
   backend.markQuitting()
-  backend.stop()
+  backend.stop('quit')
   bridge.stop()
 })
 

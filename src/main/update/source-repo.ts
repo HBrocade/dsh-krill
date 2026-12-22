@@ -5,18 +5,32 @@
  * 而那个仓库里躺着未推上游的本地提交（vision / live2d 等）—— 静默变基
  * 一旦冲突或误操作就可能丢工作。这里把 rebase 变成面板上的显式按钮。
  */
-import { execFile } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import { which } from '../backend/locate.ts'
 import { log } from '../backend/log-ring.ts'
 import { loadConfig } from '../config/store.ts'
 import type { SourceRepoUpdate } from '@shared/ipc'
 
 const run = promisify(execFile)
 
+function resolveGit(): string {
+  const bin = which('git')
+  if (bin === null) throw new Error('未找到 git 命令，请先安装 git。')
+  // macOS 未装 Xcode Command Line Tools 时 /usr/bin/git 只是桩，执行会弹系统安装框
+  if (process.platform === 'darwin' && bin === '/usr/bin/git') {
+    const clt = spawnSync('xcode-select', ['-p'], { encoding: 'utf8', timeout: 5_000 })
+    if (clt.status !== 0) {
+      throw new Error('macOS 尚未安装 Xcode 命令行工具，请先运行 `xcode-select --install`。')
+    }
+  }
+  return bin
+}
+
 async function git(cwd: string, args: string[], timeoutMs = 60_000): Promise<string> {
-  const { stdout } = await run('git', ['-C', cwd, ...args], { timeout: timeoutMs, encoding: 'utf8' })
+  const { stdout } = await run(resolveGit(), ['-C', cwd, ...args], { timeout: timeoutMs, encoding: 'utf8' })
   return stdout.trim()
 }
 

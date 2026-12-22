@@ -77,6 +77,9 @@ export function VisionCard(): React.JSX.Element | null {
               {st.modelMissing ? (
                 <option value={st.config.model}>{st.config.model}（本机没有）</option>
               ) : null}
+              {st.modelNotVision ? (
+                <option value={st.config.model}>{st.config.model}（不支持识图）</option>
+              ) : null}
               {st.config.model === '' ? <option value="">（未选择）</option> : null}
               {visionModels.map((m) => <option key={m.name} value={m.name}>{m.name}</option>)}
             </select>

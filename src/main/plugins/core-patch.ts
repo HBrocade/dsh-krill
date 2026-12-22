@@ -18,8 +18,10 @@
  * 没有 pnpm 工程结构，而 `patch` 天然可逆（`patch -R`）。
  */
 import { spawn } from 'node:child_process'
-import { readFileSync, existsSync, mkdirSync, cpSync, rmSync, readdirSync } from 'node:fs'
+import { readFileSync, existsSync, rmSync, readdirSync, renameSync } from 'node:fs'
+import { cp } from 'node:fs/promises'
 import { join } from 'node:path'
+import { assertInside, isValidPackageName } from '../config/dsh-home.ts'
 import { log } from '../backend/log-ring.ts'
 import { locateDsh, userDshRoot, readDshVersion } from '../backend/locate.ts'
 import { compareVersions, parseVersion } from '@shared/semver'
@@ -80,14 +82,37 @@ export function readDecls(pluginDir: string): CorePatchDecl[] {
     }
     const raw = pkg.krill?.corePatches
     if (!Array.isArray(raw)) return []
-    return raw.filter((d): d is CorePatchDecl =>
-      d !== null && typeof d === 'object'
-      && typeof (d as CorePatchDecl).package === 'string'
-      && typeof (d as CorePatchDecl).authoredFor === 'string'
-      && typeof (d as CorePatchDecl).file === 'string')
+    return raw.filter((d): d is CorePatchDecl => {
+      if (d === null || typeof d !== 'object') return false
+      const c = d as CorePatchDecl
+      if (typeof c.package !== 'string' || !isValidPackageName(c.package)) return false
+      if (typeof c.authoredFor !== 'string' || typeof c.file !== 'string' || c.file === '') return false
+      try {
+        assertInside(pluginDir, join(pluginDir, c.file), '补丁文件')
+        if (c.verify !== undefined) {
+          assertInside('/__pkg_root__', join('/__pkg_root__', c.verify.file), '探针文件')
+        }
+      } catch {
+        return false
+      }
+      return true
+    })
   } catch {
     return []
   }
+}
+
+/** 安全解析目标包目录与补丁文件路径，阻断路径穿越。 */
+function resolvePatchTargets(
+  runtimeRoot: string,
+  pluginDir: string,
+  d: CorePatchDecl,
+): { pkgDir: string; patchFile: string } {
+  if (!isValidPackageName(d.package)) throw new Error(`非法补丁目标包名：${d.package}`)
+  const nmRoot = join(runtimeRoot, 'node_modules')
+  const pkgDir = assertInside(nmRoot, join(nmRoot, ...d.package.split('/')), '补丁目标包')
+  const patchFile = assertInside(pluginDir, join(pluginDir, d.file), '补丁文件')
+  return { pkgDir, patchFile }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -115,7 +140,7 @@ export function writableRuntimeRoot(): string {
  *
  * @returns 可写运行时的根目录
  */
-export function ensureWritableRuntime(onOutput?: (line: string) => void): string {
+export async function ensureWritableRuntime(onOutput?: (line: string) => void): Promise<string> {
   const target = writableRuntimeRoot()
   if (existsSync(join(target, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'))) {
     return target
@@ -124,12 +149,19 @@ export function ensureWritableRuntime(onOutput?: (line: string) => void): string
   if (source === null) throw new Error('找不到 dsh 运行时，无法准备可写副本')
   onOutput?.('首次打补丁：正在把 dsh 运行时复制到应用数据目录（约 216MB，只做一次）…')
   log(`复制运行时 ${source} → ${target}`)
-  mkdirSync(target, { recursive: true })
-  cpSync(source, target, { recursive: true, dereference: true })
-  const got = readDshVersion(target)
-  if (got === null) throw new Error(`复制完成但读不到版本号，副本可能不完整：${target}`)
-  onOutput?.(`运行时副本已就绪（${got}）`)
-  return target
+  const staging = `${target}.copy-${String(Date.now())}`
+  try {
+    await cp(source, staging, { recursive: true, dereference: true })
+    const got = readDshVersion(staging)
+    if (got === null) throw new Error(`复制完成但读不到版本号，副本可能不完整：${staging}`)
+    rmSync(target, { recursive: true, force: true })
+    renameSync(staging, target)
+    onOutput?.(`运行时副本已就绪（${got}）`)
+    return target
+  } catch (e) {
+    rmSync(staging, { recursive: true, force: true })
+    throw e
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -139,8 +171,10 @@ export function ensureWritableRuntime(onOutput?: (line: string) => void): string
 /** 靠探针回读判断补丁在不在 —— 比自己记一本账可靠，账本会和现实脱节。 */
 function probeApplied(root: string, d: CorePatchDecl): boolean {
   if (d.verify === undefined) return false
-  const f = join(root, 'node_modules', ...d.package.split('/'), d.verify.file)
   try {
+    const nmRoot = join(root, 'node_modules')
+    const pkgDir = assertInside(nmRoot, join(nmRoot, ...d.package.split('/')), '补丁目标包')
+    const f = assertInside(pkgDir, join(pkgDir, d.verify.file), '探针文件')
     return readFileSync(f, 'utf8').includes(d.verify.contains)
   } catch {
     return false
@@ -220,8 +254,14 @@ export async function canApply(pluginDir: string): Promise<PatchOutcome[]> {
 
   const results: PatchOutcome[] = []
   for (const d of decls) {
-    const pkgDir = join(root, 'node_modules', ...d.package.split('/'))
-    const patchFile = join(pluginDir, d.file)
+    let pkgDir: string
+    let patchFile: string
+    try {
+      ({ pkgDir, patchFile } = resolvePatchTargets(root, pluginDir, d))
+    } catch (e) {
+      results.push({ package: d.package, ok: false, detail: e instanceof Error ? e.message : String(e) })
+      continue
+    }
     if (!existsSync(pkgDir)) {
       results.push({ package: d.package, ok: false, detail: `运行时里没有这个包：${pkgDir}` })
       continue
@@ -231,7 +271,7 @@ export async function canApply(pluginDir: string): Promise<PatchOutcome[]> {
       continue
     }
     // 已经打过的算兼容 —— 它此刻就在生效
-    if (probeApplied(root, d)) {
+    if (d.verify !== undefined && probeApplied(root, d)) {
       results.push({ package: d.package, ok: true, detail: '已是打过补丁的状态' })
       continue
     }
@@ -274,22 +314,46 @@ export async function apply(
   const decls = readDecls(pluginDir)
   if (decls.length === 0) return []
 
-  const root = ensureWritableRuntime(onOutput)
-  const results: PatchOutcome[] = []
+  const root = await ensureWritableRuntime(onOutput)
 
+  // 先整批干跑：有一处贴不上就完全不动运行时，避免留下半套补丁
+  const dryResults: PatchOutcome[] = []
   for (const d of decls) {
-    const pkgDir = join(root, 'node_modules', ...d.package.split('/'))
-    const patchFile = join(pluginDir, d.file)
+    let pkgDir: string
+    let patchFile: string
+    try {
+      ({ pkgDir, patchFile } = resolvePatchTargets(root, pluginDir, d))
+    } catch (e) {
+      dryResults.push({ package: d.package, ok: false, detail: e instanceof Error ? e.message : String(e) })
+      continue
+    }
     if (!existsSync(pkgDir)) {
-      results.push({ package: d.package, ok: false, detail: `运行时里没有这个包：${pkgDir}` })
+      dryResults.push({ package: d.package, ok: false, detail: `运行时里没有这个包：${pkgDir}` })
       continue
     }
     if (!existsSync(patchFile)) {
-      results.push({ package: d.package, ok: false, detail: `插件声明了补丁但文件不存在：${patchFile}` })
+      dryResults.push({ package: d.package, ok: false, detail: `插件声明了补丁但文件不存在：${patchFile}` })
       continue
     }
-    // 已经打过就跳过 —— patch 重复应用会失败，那种失败没有诊断价值
-    if (probeApplied(root, d)) {
+    if (d.verify !== undefined && probeApplied(root, d)) {
+      dryResults.push({ package: d.package, ok: true, detail: '已是打过补丁的状态，跳过' })
+      continue
+    }
+    const r = await runPatch(pkgDir, patchFile, false, true)
+    dryResults.push({
+      package: d.package,
+      ok: r.ok,
+      detail: r.ok ? '干跑通过' : `贴不上：${r.out.slice(0, 300)}`,
+    })
+  }
+  if (dryResults.some((r) => !r.ok)) return dryResults
+
+  const results: PatchOutcome[] = []
+  const appliedInBatch: Array<{ d: CorePatchDecl; pkgDir: string; patchFile: string }> = []
+
+  for (const d of decls) {
+    const { pkgDir, patchFile } = resolvePatchTargets(root, pluginDir, d)
+    if (d.verify !== undefined && probeApplied(root, d)) {
       results.push({ package: d.package, ok: true, detail: '已是打过补丁的状态，跳过' })
       continue
     }
@@ -302,17 +366,31 @@ export async function apply(
     }
 
     const r = await runPatch(pkgDir, patchFile, false)
-    const verified = r.ok && probeApplied(root, d)
+    const verified = r.ok && (d.verify === undefined ? true : probeApplied(root, d))
+    if (!verified) {
+      sweepRejects(pkgDir)
+      // 逆序回滚本批已应用的其他补丁，不留半套状态
+      for (const prev of [...appliedInBatch].reverse()) {
+        await runPatch(prev.pkgDir, prev.patchFile, true)
+        sweepRejects(prev.pkgDir)
+      }
+      results.push({
+        package: d.package,
+        ok: false,
+        detail: !r.ok
+          ? `打补丁失败：${r.out.slice(0, 300)}`
+          : `patch 报成功但回读校验没找到 ${d.verify?.contains ?? '预期标记'} —— 可能打到了错误位置`,
+      })
+      onOutput?.(`✗ ${d.package}：${results[results.length - 1]?.detail ?? ''}`)
+      return results
+    }
+    appliedInBatch.push({ d, pkgDir, patchFile })
     results.push({
       package: d.package,
-      ok: verified,
-      detail: !r.ok
-        ? `打补丁失败：${r.out.slice(0, 300)}`
-        : verified
-          ? '已应用并回读校验通过'
-          : `patch 报成功但回读校验没找到 ${d.verify?.contains ?? '预期标记'} —— 可能打到了错误位置`,
+      ok: true,
+      detail: d.verify === undefined ? '已应用（无探针）' : '已应用并回读校验通过',
     })
-    onOutput?.(`${verified ? '✓' : '✗'} ${d.package}：${results[results.length - 1]?.detail ?? ''}`)
+    onOutput?.(`✓ ${d.package}：${results[results.length - 1]?.detail ?? ''}`)
   }
   return results
 }
@@ -328,15 +406,21 @@ export async function revert(
 
   const results: PatchOutcome[] = []
   for (const d of decls) {
-    const pkgDir = join(root, 'node_modules', ...d.package.split('/'))
-    const patchFile = join(pluginDir, d.file)
+    let pkgDir: string
+    let patchFile: string
+    try {
+      ({ pkgDir, patchFile } = resolvePatchTargets(root, pluginDir, d))
+    } catch (e) {
+      results.push({ package: d.package, ok: false, detail: e instanceof Error ? e.message : String(e) })
+      continue
+    }
     if (!existsSync(pkgDir) || !existsSync(patchFile)) continue
-    if (!probeApplied(root, d)) {
+    if (d.verify !== undefined && !probeApplied(root, d)) {
       results.push({ package: d.package, ok: true, detail: '本来就没打，跳过' })
       continue
     }
     const r = await runPatch(pkgDir, patchFile, true)
-    const gone = !probeApplied(root, d)
+    const gone = d.verify === undefined ? r.ok : !probeApplied(root, d)
     results.push({
       package: d.package,
       ok: r.ok && gone,

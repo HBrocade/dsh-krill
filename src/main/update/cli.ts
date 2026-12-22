@@ -4,12 +4,12 @@
  * 升级装到 **userData** 而不是 app bundle：`.app/Contents/Resources` 在签名后只读，
  * 往那儿写会失败。locate.ts 的优先级里 userData 排在内嵌之前，正是为了让升级生效。
  */
-import { spawn, spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import {
   mkdirSync, readdirSync, rmSync, renameSync, existsSync, readFileSync, writeFileSync, copyFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 import { fetchVersions } from './registry.ts'
 import { embeddedVersion, userDshRoot, readDshVersion, locateDsh, which } from '../backend/locate.ts'
 import { log } from '../backend/log-ring.ts'
@@ -71,11 +71,11 @@ export async function check(options: { force?: boolean } = {}): Promise<CliFacts
  *
  * @returns 额外的 npm 参数；不需要动网络配置时为空数组
  */
-function networkArgs(stagingDir: string): string[] {
+function networkArgs(rcPath: string): { args: string[]; rcFile: string | null } {
   const cfg = loadConfig()
   const registry = cfg.npmRegistry.trim()
   const proxy = cfg.npmProxy.trim()
-  if (registry === '' && proxy === '') return []   // 照 ~/.npmrc 办
+  if (registry === '' && proxy === '') return { args: [], rcFile: null }   // 照 ~/.npmrc 办
 
   // 只在用户**明确**要改代理时才动代理行。
   // 之前这里无条件过滤，结果只填了 registry 也把 .npmrc 里的代理摘掉了 ——
@@ -103,27 +103,67 @@ function networkArgs(stagingDir: string): string[] {
     log(`npm 代理：${proxy}`)
   }
 
-  const rc = join(stagingDir, '.krill-npmrc')
-  writeFileSync(rc, `${lines.join('\n')}\n`, 'utf8')
-  return ['--userconfig', rc]
+  // 临时 npmrc 可能包含私有源 token，必须放在 staging 外且设为 0600，安装结束即删
+  writeFileSync(rcPath, `${lines.join('\n')}\n`, { encoding: 'utf8', mode: 0o600 })
+  return { args: ['--userconfig', rcPath], rcFile: rcPath }
 }
 
 /**
- * 把暂存树换成正式的那棵。
- *
- * 两次 rename 都在同一个卷内，各自是原子的；中间那一瞬 userDshRoot() 不存在，
- * 但那时不会有人去读它 —— 后端仍跑在自己已打开的 inode 上，重启后才会走新路径。
- * 旧树留到最后再删，删失败也只是占点盘，不影响这次升级。
+ * 把暂存树换成正式的那棵，保留旧树路径供启动验证失败时回滚。
+ * 若第二次 rename 失败，立即把旧树原地还原。
  */
-function swapIn(staging: string): void {
+function swapIn(staging: string): string | null {
   const live = userDshRoot()
-  const retired = `${live}.old-${String(Date.now())}`
-  if (existsSync(live)) renameSync(live, retired)
-  renameSync(staging, live)
+  const retired = existsSync(live) ? `${live}.old-${String(Date.now())}` : null
+  if (retired !== null) renameSync(live, retired)
+  try {
+    renameSync(staging, live)
+  } catch (e) {
+    if (retired !== null && existsSync(retired) && !existsSync(live)) {
+      try { renameSync(retired, live) } catch { /* 保留 retired 供人工恢复 */ }
+    }
+    throw e
+  }
+  return retired
+}
+
+/** 新运行时启动验证通过后删除旧树。 */
+export function commitSwap(retired: string | null): void {
+  if (retired === null || !existsSync(retired)) return
   try {
     rmSync(retired, { recursive: true, force: true })
   } catch (e) {
     log(`旧运行时没删掉，可手动清理 ${retired}：${e instanceof Error ? e.message : String(e)}`, 'stderr')
+  }
+}
+
+/** 新运行时启动失败时回滚到旧树；首次升级失败时移除失败副本以回退内嵌/系统运行时。 */
+export function rollbackSwap(retired: string | null): void {
+  const live = userDshRoot()
+  if (retired === null) {
+    if (!existsSync(live)) return
+    const failed = `${live}.failed-${String(Date.now())}`
+    try {
+      renameSync(live, failed)
+      try { rmSync(failed, { recursive: true, force: true }) } catch { /* 忽略 */ }
+      log(`已移除首次升级失败的运行时副本，回退到内嵌/系统运行时`, 'stderr')
+    } catch (e) {
+      log(`移除首次升级失败的运行时副本失败，请手动删除 ${live}：${e instanceof Error ? e.message : String(e)}`, 'stderr')
+    }
+    return
+  }
+  if (!existsSync(retired)) {
+    log(`回滚失败：找不到旧运行时备份 ${retired}`, 'stderr')
+    return
+  }
+  const failed = `${live}.failed-${String(Date.now())}`
+  try {
+    if (existsSync(live)) renameSync(live, failed)
+    renameSync(retired, live)
+    log(`已将运行时回滚至升级前版本（失败版本保留于 ${failed}）`, 'stderr')
+    try { rmSync(failed, { recursive: true, force: true }) } catch { /* 忽略 */ }
+  } catch (e) {
+    log(`回滚运行时失败，请手动将 ${retired} 恢复为 ${live}：${e instanceof Error ? e.message : String(e)}`, 'stderr')
   }
 }
 
@@ -155,7 +195,15 @@ let fullReinstallNext = false
  *
  * 非 APFS 卷退回普通 `cp -R`：多花点时间和空间，仍然远比全量下载便宜。
  */
-function prepareStaging(seed: boolean, onOutput?: (line: string) => void): boolean {
+function runCopy(args: readonly string[]): Promise<boolean> {
+  return new Promise((resolve) => {
+    const p = spawn('cp', [...args], { stdio: 'ignore', windowsHide: true })
+    p.on('error', () => resolve(false))
+    p.on('close', (code) => resolve(code === 0))
+  })
+}
+
+async function prepareStaging(seed: boolean, onOutput?: (line: string) => void): Promise<boolean> {
   const staging = stagingRoot()
   rmSync(staging, { recursive: true, force: true })
   mkdirSync(staging, { recursive: true })
@@ -167,10 +215,10 @@ function prepareStaging(seed: boolean, onOutput?: (line: string) => void): boole
 
   const dest = join(staging, 'node_modules')
   onOutput?.('正在克隆现有运行时（写时复制，不占额外空间）…')
-  let ok = spawnSync('cp', ['-c', '-R', liveModules, dest]).status === 0
+  let ok = await runCopy(['-c', '-R', liveModules, dest])
   if (!ok) {
     onOutput?.('该卷不支持写时复制，改用普通复制…')
-    ok = spawnSync('cp', ['-R', liveModules, dest]).status === 0
+    ok = await runCopy(['-R', liveModules, dest])
   }
   if (!ok) {
     rmSync(dest, { recursive: true, force: true })
@@ -212,134 +260,135 @@ function familyVersionsMatch(root: string, want: string): boolean {
   return true
 }
 
-export function install(version: string, onOutput?: (line: string) => void): Promise<string> {
+/**
+ * 认出「其实是断网」的 ETARGET。
+ *
+ * npm 连不上 registry 时不直说：重试用完就回落到本地缓存里那份旧 packument，
+ * 新版本不在里面，于是报 ETARGET「No matching version found」—— 看起来像版本不存在。
+ * 实测日志：三次 `attempt N failed with ECONNREFUSED`，接一条 `GET 200 … (cache stale)`，
+ * 而当时是 .npmrc 里的本机代理没开；版本检测走的是主进程直连，所以照样查得到新版本。
+ */
+function explainFailure(tail: string[]): string | null {
+  const text = tail.join('\n')
+  const net = /failed with (ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN)/.exec(text)
+  if (net === null || !/\bETARGET\b/.test(text)) return null
+  return `npm 连不上 registry（${net[1]}），只能拿本地旧缓存凑数，所以看不到新版本 —— 版本本身是存在的。`
+    + (net[1] === 'ECONNREFUSED'
+      ? '多半是代理没开：~/.npmrc 或下方「代理」里配的地址拒绝连接。开好代理再试，或把代理设成 off 直连。'
+      : '检查网络或代理后再试。')
+}
+
+export async function install(
+  version: string,
+  onOutput?: (line: string) => void,
+): Promise<{ version: string; retired: string | null }> {
   const target = stagingRoot()
-  const seeded = prepareStaging(!fullReinstallNext, onOutput)
+  const seeded = await prepareStaging(!fullReinstallNext, onOutput)
   fullReinstallNext = false
-  // networkArgs 会往暂存目录写临时 npmrc，必须在目录建好之后
+  // 临时 npmrc 写在 staging 之外并使用唯一文件名，避免被 swapIn 带入或递归重装时互相覆盖
+  const net = networkArgs(`${target}.${String(Date.now())}-${Math.random().toString(16).slice(2, 8)}.npmrc`)
   const args = [
     'install', '--prefix', target, '--no-audit', '--no-fund', '--no-save',
-    // 没有 TTY 时 npm 默认几乎不出声 —— 实测装 300MB 的树全程只有两行
-    // （一个空行 + 最后的 "added N packages in 8m"），面板看起来和卡死一样。
-    // http 级别每个包请求一行，是无 TTY 下唯一能拿到的真实进度。
     '--loglevel=http',
-    // 空目录装 = 没有 lockfile，整棵树要现解析：实测 1300 多次元数据请求。
-    //
-    // 慢在重试退避，不在网速：实测 14 次请求各卡了 10 秒整 —— 那是
-    // fetch-retry-mintimeout 的默认值，重试本身只花 18ms。调到 2 秒。
-    //
-    // 没有加 --maxsockets：首次请求失败多半是镜像站在高并发下限流，
-    // 加大并发只会更糟。默认 15 条已经够。
     '--fetch-retry-mintimeout=2000',
     '--fetch-retry-maxtimeout=15000',
-    // 这里**不能**加 --prefer-offline。
-    //
-    // 它的语义是「缓存里有就别回源」，而我们每次装的恰恰是刚发布的新版本 ——
-    // 正好撞在它的失效面上。实测升级 0.1.1-rc.1 时 npm 直接吃了本地那份还没有
-    // 该版本的 packument（日志：`GET 200 … 5ms (cache stale)`，5ms 是读磁盘不是走网），
-    // 报 ETARGET「No matching version found」，看起来像是版本不存在，
-    // 而 registry 上明明有。加它是为了让重试便宜些，但代价是把新版本变成不可见。
-    //
-    // 想省的其实是 tarball 的重复下载，而那个 npm 本来就按内容寻址缓存，无需额外开关。
-    ...networkArgs(target),
+    ...net.args,
     '--omit', 'dev', `${PKG}@${version}`,
   ]
   log(`升级 dsh → ${version}（装入 ${target}）`)
 
-  return new Promise((resolve, reject) => {
-    // 必须用解析出的绝对路径：从 Finder 启动时 launchd 只给最小 PATH，
-    // 裸 'npm' 会直接 ENOENT —— 而开发者在终端里永远复现不了
-    const npm = which('npm')
-    if (npm === null) {
-      reject(new Error(
-        '找不到 npm。升级 dsh 运行时需要它 —— 请确认已装 Node.js，'
-        + '且 npm 在登录 shell 的 PATH 里（App 会从登录 shell 读一次 PATH）。',
-      ))
-      return
-    }
-    const proc = spawn(npm, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
-    const startedAt = Date.now()
-    const tail: string[] = []
-    let lastLineAt = Date.now()
-
-    // npm 先把整棵树解析完才开始落盘，所以头几分钟 node_modules 根本不存在。
-    // 数 http 行就能知道解析进行到哪了 —— 否则界面上只有一个不动的计时器。
-    let fetched = 0
-    const remember = (chunk: Buffer): void => {
-      const text = chunk.toString()
-      for (const line of text.split('\n')) {
-        if (line.trim() === '') continue
-        lastLineAt = Date.now()
-        tail.push(line)
-        if (tail.length > 40) tail.shift()
-        if (line.startsWith('npm http')) {
-          fetched += 1
-          // http 行有一千多条，全写进日志会把别的都冲掉；只喂面板
-        } else {
-          onOutput?.(line)
-          log(line, 'stdout')
+  try {
+    return await new Promise<{ version: string; retired: string | null }>((resolve, reject) => {
+      // 必须用解析出的绝对路径；并把所在 bin 目录前置到 PATH，
+      // 否则代装的 npm（#!/usr/bin/env node）在无系统 Node 的机器上会直接 ENOENT
+      const npm = which('npm')
+      if (npm === null) {
+        reject(new Error(
+          '找不到 npm。升级 dsh 运行时需要它 —— 请确认已装 Node.js，'
+          + '且 npm 在登录 shell 的 PATH 里（App 会从登录 shell 读一次 PATH）。',
+        ))
+        return
+      }
+      const npmEnv = {
+        ...process.env,
+        PATH: `${dirname(npm)}${delimiter}${process.env.PATH ?? ''}`,
+      }
+      const proc = spawn(npm, args, { env: npmEnv, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+      const startedAt = Date.now()
+      const tail: string[] = []
+      let lastLineAt = Date.now()
+      let fetched = 0
+      const remember = (chunk: Buffer): void => {
+        const text = chunk.toString()
+        for (const line of text.split('\n')) {
+          if (line.trim() === '') continue
+          lastLineAt = Date.now()
+          tail.push(line)
+          if (tail.length > 40) tail.shift()
+          if (line.startsWith('npm http')) {
+            fetched += 1
+          } else {
+            onOutput?.(line)
+            log(line, 'stdout')
+          }
         }
       }
-    }
-    proc.stdout?.on('data', remember)
-    proc.stderr?.on('data', remember)
+      proc.stdout?.on('data', remember)
+      proc.stderr?.on('data', remember)
 
-    /**
-     * 心跳。
-     *
-     * http 行只覆盖解析与下载；解压落盘那几分钟 npm 一声不吭，而那恰恰是最久的一段。
-     * 所以静默超过 3 秒就自己报一次：已用时 + 已落盘的包数（读 node_modules 顶层项数，
-     * 比 du 便宜得多）。宁可报个粗略的数，也不要让人对着不动的界面猜死没死。
-     */
-    const nodeModules = join(target, 'node_modules')
-    const beat = setInterval(() => {
-      const secs = Math.round((Date.now() - startedAt) / 1000)
-      const mmss = `${String(Math.floor(secs / 60))}:${String(secs % 60).padStart(2, '0')}`
-      let written = 0
-      try { written = readdirSync(nodeModules).length } catch { /* 解析阶段还没建出来 */ }
-      const quiet = Date.now() - lastLineAt > 8_000 ? '（当前请求较慢，正在重试…）' : ''
-      onOutput?.(written > 0
-        ? `正在落盘… ${String(written)} 个包 · 已用时 ${mmss}`
-        : `正在解析依赖… 已请求 ${String(fetched)} 个包的元数据 · 已用时 ${mmss}${quiet}`)
-    }, 1_000)
+      const nodeModules = join(target, 'node_modules')
+      const beat = setInterval(() => {
+        const secs = Math.round((Date.now() - startedAt) / 1000)
+        const mmss = `${String(Math.floor(secs / 60))}:${String(secs % 60).padStart(2, '0')}`
+        let written = 0
+        try { written = readdirSync(nodeModules).length } catch { /* 解析阶段还没建出来 */ }
+        const quiet = Date.now() - lastLineAt > 8_000 ? '（当前请求较慢，正在重试…）' : ''
+        onOutput?.(written > 0
+          ? `正在落盘… ${String(written)} 个包 · 已用时 ${mmss}`
+          : `正在解析依赖… 已请求 ${String(fetched)} 个包的元数据 · 已用时 ${mmss}${quiet}`)
+      }, 1_000)
 
-    const done = (): void => { clearInterval(beat) }
-    proc.on('error', (err) => { done(); reject(new Error(`无法启动 npm：${err.message}`)) })
-    proc.on('exit', (code) => {
-      done()
-      if (code !== 0) {
-        reject(new Error(`npm 退出码 ${code}。最后几行：\n${tail.slice(-8).join('\n')}`))
-        return
-      }
-      const got = readDshVersion(target)
-      if (got === null) {
-        reject(new Error(`装完了但在 ${target} 读不到版本号，安装可能不完整`))
-        return
-      }
-      // 换上去之前先确认入口在 —— 半棵树换上去比装失败更难查
-      if (!existsSync(join(target, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'))) {
-        reject(new Error(`暂存目录里没有 lib/bin.js，安装不完整，已保留现场：${target}`))
-        return
-      }
-      // 增量装出混合树的话，重来一次全量的
-      if (seeded && !familyVersionsMatch(target, got)) {
-        onOutput?.('增量安装后版本不齐，改用全量重装…')
-        log('增量安装后版本不齐，改为全量重装')
-        fullReinstallNext = true
-        install(version, onOutput).then(resolve).catch(reject)
-        return
-      }
-      try {
-        onOutput?.('正在替换运行时…')
-        swapIn(target)
-      } catch (e) {
-        reject(new Error(`新版本装好了但替换失败：${e instanceof Error ? e.message : String(e)}`))
-        return
-      }
-      log(`dsh 已升级到 ${got}`)
-      resolve(got)
+      const done = (): void => { clearInterval(beat) }
+      proc.on('error', (err) => { done(); reject(new Error(`无法启动 npm：${err.message}`)) })
+      // 监听 close 而非 exit：确保 tail 读完整再做失败原因诊断
+      proc.on('close', (code) => {
+        done()
+        if (code !== 0) {
+          const hint = explainFailure(tail)
+          reject(new Error(`${hint === null ? '' : `${hint}\n\n`}npm 退出码 ${code}。最后几行：\n${tail.slice(-8).join('\n')}`))
+          return
+        }
+        const got = readDshVersion(target)
+        if (got === null) {
+          reject(new Error(`装完了但在 ${target} 读不到版本号，安装可能不完整`))
+          return
+        }
+        // 换上去之前先确认入口在 —— 半棵树换上去比装失败更难查
+        if (!existsSync(join(target, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'))) {
+          reject(new Error(`暂存目录里没有 lib/bin.js，安装不完整，已保留现场：${target}`))
+          return
+        }
+        // 增量装出混合树的话，重来一次全量的
+        if (seeded && !familyVersionsMatch(target, got)) {
+          onOutput?.('增量安装后版本不齐，改用全量重装…')
+          log('增量安装后版本不齐，改为全量重装')
+          fullReinstallNext = true
+          install(version, onOutput).then(resolve).catch(reject)
+          return
+        }
+        try {
+          onOutput?.('正在替换运行时…')
+          const retired = swapIn(target)
+          log(`dsh 已暂存换入 ${got}，等待重启验证`)
+          resolve({ version: got, retired })
+        } catch (e) {
+          reject(new Error(`新版本装好了但替换失败：${e instanceof Error ? e.message : String(e)}`))
+        }
+      })
     })
-  })
+  } finally {
+    if (net.rcFile !== null) rmSync(net.rcFile, { force: true })
+  }
 }
 
 /** userData 里那份升级副本的版本（没装过为 null），面板用来区分「出厂版」与「已升级」。 */

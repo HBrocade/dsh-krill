@@ -9,11 +9,17 @@
  * 比完整文档小一个数量级，我们只要版本号列表，够用。
  */
 import { maxVersion } from '@shared/semver'
+import { loadConfig } from '../config/store.ts'
 
-const REGISTRY = 'https://registry.npmjs.org'
+const DEFAULT_REGISTRY = 'https://registry.npmjs.org'
 const TIMEOUT_MS = 15_000
 /** 缓存 TTL：定时检查缺省 6 小时一次，10 分钟足够挡住面板上的连点 */
 const CACHE_TTL_MS = 10 * 60 * 1000
+
+function registryBase(): string {
+  const custom = loadConfig().npmRegistry.trim().replace(/\/+$/, '')
+  return custom !== '' ? custom : DEFAULT_REGISTRY
+}
 
 export interface PackageVersions {
   /** 全部已发布版本，未排序 */
@@ -37,7 +43,9 @@ export async function fetchVersions(
   name: string,
   options: { force?: boolean } = {},
 ): Promise<PackageVersions> {
-  const hit = cache.get(name)
+  const base = registryBase()
+  const cacheKey = `${base}|${name}`
+  const hit = cache.get(cacheKey)
   if (hit !== undefined && options.force !== true && Date.now() - hit.at < CACHE_TTL_MS) {
     return hit.value
   }
@@ -45,7 +53,7 @@ export async function fetchVersions(
   const controller = new AbortController()
   const timer = setTimeout(() => { controller.abort() }, TIMEOUT_MS)
   try {
-    const res = await fetch(`${REGISTRY}/${name.replace('/', '%2F')}`, {
+    const res = await fetch(`${base}/${encodeURIComponent(name)}`, {
       headers: { accept: 'application/vnd.npm.install-v1+json' },
       signal: controller.signal,
     })
@@ -62,7 +70,7 @@ export async function fetchVersions(
       latest: maxVersion(versions),
       taggedLatest: body['dist-tags']?.['latest'] ?? null,
     }
-    cache.set(name, { at: Date.now(), value })
+    cache.set(cacheKey, { at: Date.now(), value })
     return value
   } catch (e) {
     if (e instanceof Error && e.name === 'AbortError') {

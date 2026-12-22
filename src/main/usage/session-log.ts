@@ -11,9 +11,9 @@
  * 用户机器上不一定有，而这条路只用内置能力，实测与 CLI 输出逐字节一致。
  */
 import { zstdDecompressSync } from 'node:zlib'
-import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, statSync } from 'node:fs'
 import { join } from 'node:path'
-import { homedir } from 'node:os'
+import { dshHome } from '../config/dsh-home.ts'
 
 /** zstd 帧魔数 0xFD2FB528，小端落在文件里就是 28 B5 2F FD。 */
 const FRAME_MAGIC = Buffer.from([0x28, 0xB5, 0x2F, 0xFD])
@@ -78,7 +78,7 @@ export interface SessionEvent {
 
 /** 会话根目录：`~/.dsh/sessions/<把 cwd 编码过的目录名>/session-<uuid>/`。 */
 export function sessionsRoot(): string {
-  return join(homedir(), '.dsh', 'sessions')
+  return join(dshHome(), 'sessions')
 }
 
 export interface SessionFile {
@@ -119,8 +119,31 @@ function safeReaddir(dir: string): string[] {
  * @returns 事件与「已消费到哪」，后者传回下一次调用即可增量续读。
  */
 export function readEventsFrom(path: string, from = 0): { events: SessionEvent[]; consumed: number } {
+  let fd: number | null = null
   let decoded: DecodeResult
-  try { decoded = decodeMultiFrame(readFileSync(path), from) } catch { return { events: [], consumed: from } }
+  try {
+    fd = openSync(path, 'r')
+    const size = fstatSync(fd).size
+    const start = Math.max(0, from)
+    if (size <= start) return { events: [], consumed: start }
+    const len = size - start
+    const buf = Buffer.allocUnsafe(len)
+    let offset = 0
+    while (offset < len) {
+      const n = readSync(fd, buf, offset, len - offset, start + offset)
+      if (n === 0) break
+      offset += n
+    }
+    const slice = offset === len ? buf : buf.subarray(0, offset)
+    const part = decodeMultiFrame(slice, 0)
+    decoded = { text: part.text, consumed: start + part.consumed }
+  } catch {
+    return { events: [], consumed: from }
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd) } catch { /* 忽略 */ }
+    }
+  }
   const events: SessionEvent[] = []
   for (const line of decoded.text.split('\n')) {
     if (line.trim() === '') continue

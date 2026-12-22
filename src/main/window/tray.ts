@@ -6,7 +6,7 @@
 import { Tray, Menu, nativeImage, app } from 'electron'
 import { join } from 'node:path'
 import { existsSync } from 'node:fs'
-import { createWindow, focusWindow, getShellContents } from './shell-window.ts'
+import { attachApp, createWindow, focusWindow, getShellContents } from './shell-window.ts'
 import { getStatus, restart } from '../backend/supervisor.ts'
 import type { BackendStatus, UpdateReport } from '@shared/ipc'
 
@@ -29,9 +29,15 @@ function iconPath(): string {
   return join(app.getAppPath(), 'build', 'trayTemplate.png')
 }
 
-function goto(panel: string): void {
+function openWindow(): void {
   createWindow()
+  const s = getStatus()
+  if (s.url !== null) attachApp(s.url)
   focusWindow()
+}
+
+function goto(panel: string): void {
+  openWindow()
   getShellContents()?.send('nav:goto', { panel })
 }
 
@@ -56,11 +62,11 @@ export function refreshTray(): void {
     ...(s.dshVersion !== null ? [{ label: `dsh ${s.dshVersion}（${s.dshSource}）`, enabled: false }] : []),
     ...(s.message !== null ? [{ label: s.message.slice(0, 80), enabled: false }] : []),
     { type: 'separator' as const },
-    { label: '打开主窗口', click: () => { createWindow(); focusWindow() } },
+    { label: '打开主窗口', click: openWindow },
     { type: 'separator' as const },
     { label: pending > 0 ? `更新中心（${pending} 项可更新）` : '更新中心', click: () => goto('updates') },
     { label: '插件管理', click: () => goto('plugins') },
-    { label: '多模态', click: () => goto('vision') },
+    { label: '供应商', click: () => goto('providers') },
     { label: '桥接接口', click: () => goto('bridge') },
     { label: '日志', click: () => goto('logs') },
     { type: 'separator' as const },
@@ -84,7 +90,7 @@ export function createTray(): void {
   const img = nativeImage.createFromPath(iconPath())
   img.setTemplateImage(true)
   tray = new Tray(img)
-  tray.on('click', () => { createWindow(); focusWindow() })
+  tray.on('click', openWindow)
   refreshTray()
 }
 

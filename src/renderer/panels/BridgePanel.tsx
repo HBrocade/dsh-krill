@@ -12,7 +12,6 @@ export function BridgePanel(): React.JSX.Element {
   const [cfg, setCfg] = useState<BridgeConfig | null>(null)
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
-  const [reveal, setReveal] = useState(false)
 
   useEffect(() => {
     void window.dsh['bridge:status']().then(setSt)
@@ -35,7 +34,7 @@ export function BridgePanel(): React.JSX.Element {
 
   const copy = (text: string): void => {
     void navigator.clipboard.writeText(text).then(
-      () => setNote({ kind: 'ok', text: '接入命令已复制（含 token）' }),
+      () => setNote({ kind: 'ok', text: '接入命令已复制' }),
       () => setNote({ kind: 'err', text: '复制失败' }),
     )
   }
@@ -72,10 +71,10 @@ export function BridgePanel(): React.JSX.Element {
           </button>
         </div>
         <div className="muted hint">
-          零配置：端口由系统分配，模型与凭据取自 <span className="mono">~/.dsh</span> 全局配置
-          （和你聊天用的同一份），token 自动生成并嵌进下面的接入命令。
+          零配置：模型与凭据跟着聊天走 —— 每次任务把聊天 profile 的模型路由和 Session Log 上传开关交给 headless，
+          并打开凭据库与平台登录，API key 和账号登录都能用。
           <br />
-          <b>默认关闭</b>。启用后只绑 <span className="mono">127.0.0.1</span>、强制 Bearer token、
+          <b>默认关闭</b>。启用后只绑 <span className="mono">127.0.0.1</span>、拒绝浏览器来源的请求、
           单任务超时 {Math.round(st.limits.timeoutMs / 1000)} 秒、并发上限 {st.limits.maxConcurrent}。
         </div>
         {st.lastError !== null ? <div className="err-line">{st.lastError}</div> : null}
@@ -88,14 +87,9 @@ export function BridgePanel(): React.JSX.Element {
           <div className="muted hint">启用接口后这里会给出可直接复制的接入命令。</div>
         ) : (
           <>
-            <pre className="code-block">
-              {reveal ? st.mcpCommand : st.mcpCommand.replace(st.token, '•'.repeat(24))}
-            </pre>
+            <pre className="code-block">{st.mcpCommand}</pre>
             <div className="toolbar" style={{ marginTop: 10, marginBottom: 0 }}>
               <button className="btn btn-primary" onClick={() => copy(st.mcpCommand)}>复制命令</button>
-              <button className="btn" onClick={() => setReveal((v) => !v)}>
-                {reveal ? '隐藏 token' : '显示 token'}
-              </button>
               <span className="spacer" />
               <span className="muted">
                 装好后会多出 <span className="mono">dsh_ask</span> 与{' '}
@@ -103,9 +97,9 @@ export function BridgePanel(): React.JSX.Element {
               </span>
             </div>
             <div className="muted hint">
-              命令里的 <span className="mono">&lt;Krill.app&gt;</span> 需替换成实际安装路径；
-              开发模式下 shim 在项目的 <span className="mono">resources/bridge-mcp/index.mjs</span>。
-              token 默认打码，是为了截图或投屏时不把它一起带出去。
+              路径指向当前运行的这份 Krill（开发模式下是项目里的
+              <span className="mono">resources/bridge-mcp/index.mjs</span>），换了安装位置要重新注册。
+              命令中不含端口或 token —— shim 会在每次调用时从本机 <span className="mono">bridge.json</span> 自动读取。
             </div>
           </>
         )}

@@ -13,12 +13,15 @@
  */
 import { spawn } from 'node:child_process'
 import {
-  existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, copyFileSync,
-  statSync, lstatSync, symlinkSync, readlinkSync, readdirSync,
+  existsSync, mkdirSync, readFileSync, writeFileSync, rmSync,
+  statSync, lstatSync, symlinkSync, readlinkSync, readdirSync, realpathSync, renameSync,
 } from 'node:fs'
 import { join, basename, dirname, isAbsolute, resolve as resolvePath } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
 import { stringify } from 'yaml'
+import {
+  assertInside, backupWithRetention, dshHome, isValidPackageName, writeFileAtomic,
+} from '../config/dsh-home.ts'
 import { locateDsh } from '../backend/locate.ts'
 import { log } from '../backend/log-ring.ts'
 import { profilesRoot, readManifest } from '../update/plugins.ts'
@@ -92,28 +95,56 @@ function isTarball(p: string): boolean {
   return /\.(tgz|tar\.gz)$/i.test(p)
 }
 
-/** 解压 tarball 到目标目录（strip 掉 npm 包惯例的 package/ 顶层）。 */
-function extractTarball(file: string, into: string): Promise<void> {
+/** 校验 tar 归档条目，阻止路径穿越与绝对路径成员。 */
+function verifyTarEntries(file: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const proc = spawn('tar', ['-tzf', file], { windowsHide: true })
+    let out = ''
+    let err = ''
+    proc.stdout?.on('data', (d: Buffer) => { out += d.toString() })
+    proc.stderr?.on('data', (d: Buffer) => { err += d.toString() })
+    proc.on('error', (e) => { reject(new Error(`校验归档失败：${e.message}`)) })
+    proc.on('close', (code) => {
+      if (code !== 0) {
+        reject(new Error(`无法列出归档内容（退出码 ${String(code ?? -1)}）：${err.slice(0, 300)}`))
+        return
+      }
+      for (const line of out.split('\n')) {
+        const entry = line.trim()
+        if (entry === '') continue
+        if (entry.startsWith('/') || entry.startsWith('~') || entry.includes('\\')) {
+          reject(new Error(`归档包含非法绝对或反斜杠路径：${entry}`))
+          return
+        }
+        const segs = entry.split('/')
+        if (segs.includes('..')) {
+          reject(new Error(`归档包含路径穿越条目：${entry}`))
+          return
+        }
+      }
+      resolve()
+    })
+  })
+}
+
+/** 解压 tarball 到目标目录（先校验归档条目，再 strip 掉 npm 包惯例的 package/ 顶层）。 */
+async function extractTarball(file: string, into: string): Promise<void> {
+  await verifyTarEntries(file)
   mkdirSync(into, { recursive: true })
   return new Promise((resolve, reject) => {
     const proc = spawn('tar', ['-xzf', file, '-C', into, '--strip-components=1'], { windowsHide: true })
     let err = ''
     proc.stderr?.on('data', (d: Buffer) => { err += d.toString() })
     proc.on('error', (e) => { reject(new Error(`解压失败：${e.message}`)) })
-    proc.on('exit', (code) => {
+    proc.on('close', (code) => {
       if (code === 0) resolve()
       else reject(new Error(`解压退出码 ${code}：${err.slice(0, 300)}`))
     })
   })
 }
 
-/**
- * 把安装来源变成一个本地目录。
- *
- * 支持：本地目录 / 本地 .tgz / http(s) 的 .tgz。
- * 下载与解压统一落到 `~/.dsh/desktop-plugins/<包名>/` —— 桌面端自管，不污染 profile。
- */
-export async function materialize(spec: string): Promise<string> {
+/** 把安装来源物化到独立暂存目录（本地目录插件原地引用），不提前覆盖现有版本。 */
+async function stageSpec(spec: string): Promise<{ dir: string; isTemp: boolean }> {
   const trimmed = spec.trim()
   if (trimmed === '') throw new Error('安装来源不能为空')
 
@@ -121,54 +152,80 @@ export async function materialize(spec: string): Promise<string> {
     if (!isTarball(trimmed)) {
       throw new Error('目前只支持 .tgz 链接。GitHub 仓库请先下载 Release 里的 tgz，或克隆到本地后用目录安装。')
     }
-    const res = await fetch(trimmed)
+    const res = await fetch(trimmed, { signal: AbortSignal.timeout(60_000) })
     if (!res.ok) throw new Error(`下载失败：HTTP ${res.status}`)
     const tmp = join(tmpdir(), `krill-plugin-${String(Date.now())}.tgz`)
-    writeFileSync(tmp, Buffer.from(await res.arrayBuffer()))
-    const dir = await unpackInto(tmp, basename(trimmed).replace(/\.(tgz|tar\.gz)$/i, ''))
-    rmSync(tmp, { force: true })
-    return dir
+    try {
+      writeFileSync(tmp, Buffer.from(await res.arrayBuffer()))
+      const staging = join(tmpdir(), `krill-unpack-${String(Date.now())}-${Math.random().toString(16).slice(2, 8)}`)
+      await extractTarball(tmp, staging)
+      return { dir: staging, isTemp: true }
+    } finally {
+      rmSync(tmp, { force: true })
+    }
   }
 
-  const abs = isAbsolute(trimmed) ? trimmed : resolvePath(homedir(), trimmed)
+  const expanded = trimmed.startsWith('~/') ? join(homedir(), trimmed.slice(2)) : trimmed
+  const abs = isAbsolute(expanded) ? expanded : resolvePath(homedir(), expanded)
   if (!existsSync(abs)) throw new Error(`路径不存在：${abs}`)
   if (isTarball(abs)) {
-    return unpackInto(abs, basename(abs).replace(/\.(tgz|tar\.gz)$/i, ''))
+    const staging = join(tmpdir(), `krill-unpack-${String(Date.now())}-${Math.random().toString(16).slice(2, 8)}`)
+    await extractTarball(abs, staging)
+    return { dir: staging, isTemp: true }
   }
   if (!statSync(abs).isDirectory()) throw new Error(`既不是目录也不是 .tgz：${abs}`)
   if (!existsSync(join(abs, 'package.json'))) {
     throw new Error(`${abs} 里没有 package.json，不像是一个插件包`)
   }
   // 本地目录直接用，不复制 —— 开发中的插件要能改完立刻重新注入
-  return abs
+  return { dir: abs, isTemp: false }
 }
 
-async function unpackInto(tarball: string, fallbackName: string): Promise<string> {
-  const staging = join(tmpdir(), `krill-unpack-${String(Date.now())}`)
-  await extractTarball(tarball, staging)
-  let name = fallbackName
+/** 校验全部通过后，把暂存目录安全换入受管 `desktop-plugins/`，保留 prev 供失败回滚。 */
+async function commitStaged(staging: string, name: string): Promise<{ dir: string; prev: string | null }> {
+  if (!isValidPackageName(name)) throw new Error(`非法插件包名：${name}`)
+  const root = desktopPluginsRoot()
+  const target = assertInside(root, join(root, ...name.split('/')), '插件目标目录')
+  mkdirSync(dirname(target), { recursive: true })
+  const prev = existsSync(target) ? `${target}.prev-${String(Date.now())}` : null
+  if (prev !== null) renameSync(target, prev)
   try {
-    const pkg = JSON.parse(readFileSync(join(staging, 'package.json'), 'utf8')) as { name?: unknown }
-    if (typeof pkg.name === 'string' && pkg.name !== '') name = pkg.name
-  } catch {
-    throw new Error('解压后没找到 package.json，这个 tarball 不像插件包')
-  }
-  const target = join(desktopPluginsRoot(), ...name.split('/'))
-  rmSync(target, { recursive: true, force: true })
-  mkdirSync(join(target, '..'), { recursive: true })
-  // 用 rename 而不是逐文件拷贝；跨设备时回落到 cp -R
-  try {
-    const { renameSync } = await import('node:fs')
     renameSync(staging, target)
   } catch {
-    await new Promise<void>((res, rej) => {
-      const p = spawn('cp', ['-R', staging, target], { windowsHide: true })
-      p.on('exit', (c) => { c === 0 ? res() : rej(new Error(`拷贝失败，退出码 ${String(c)}`)) })
-      p.on('error', rej)
-    })
-    rmSync(staging, { recursive: true, force: true })
+    try {
+      await new Promise<void>((res, rej) => {
+        const p = spawn('cp', ['-R', staging, target], { windowsHide: true })
+        p.on('close', (c) => { c === 0 ? res() : rej(new Error(`拷贝失败，退出码 ${String(c)}`)) })
+        p.on('error', rej)
+      })
+      rmSync(staging, { recursive: true, force: true })
+    } catch (e) {
+      rmSync(target, { recursive: true, force: true })
+      if (prev !== null && existsSync(prev)) renameSync(prev, target)
+      throw e
+    }
   }
-  return target
+  return { dir: target, prev }
+}
+
+/**
+ * 把安装来源变成一个本地目录（保留导出供独立调用）。
+ *
+ * 支持：本地目录 / 本地 .tgz / http(s) 的 .tgz。
+ * 下载与解压统一落到 `~/.dsh/desktop-plugins/<包名>/` —— 桌面端自管，不污染 profile。
+ */
+export async function materialize(spec: string): Promise<string> {
+  const staged = await stageSpec(spec)
+  if (!staged.isTemp) return staged.dir
+  try {
+    const name = readPackageName(staged.dir)
+    const { dir, prev } = await commitStaged(staged.dir, name)
+    if (prev !== null) rmSync(prev, { recursive: true, force: true })
+    return dir
+  } catch (e) {
+    rmSync(staged.dir, { recursive: true, force: true })
+    throw e
+  }
 }
 
 /**
@@ -251,10 +308,23 @@ function linkPackSubPackages(
   packDir: string,
   onOutput?: (line: string) => void,
 ): void {
+  const nmRoot = join(profilesRoot(), profile, 'node_modules')
   for (const sub of packSubPackages(packDir)) {
-    const target = join(profilesRoot(), profile, 'node_modules', ...sub.name.split('/'))
+    if (!isValidPackageName(sub.name)) {
+      throw new Error(`非法子包名：${sub.name}`)
+    }
+    const target = assertInside(nmRoot, join(nmRoot, ...sub.name.split('/')), '子包链接')
     mkdirSync(dirname(target), { recursive: true })
-    try { rmSync(target, { recursive: true, force: true }) } catch { /* 本来就没有 */ }
+    try {
+      const lst = lstatSync(target)
+      if (!lst.isSymbolicLink()) {
+        throw new Error(`子包目标 ${target} 是实体目录而非软链，拒绝覆盖`)
+      }
+      rmSync(target, { force: true })
+    } catch (e) {
+      if (e instanceof Error && e.message.includes('实体目录')) throw e
+      /* 本来就没有 */
+    }
     try {
       symlinkSync(sub.dir, target, 'dir')
       onOutput?.(`子包 ${sub.name} 已链入 ${profile} 的 node_modules`)
@@ -268,27 +338,55 @@ function linkPackSubPackages(
 }
 
 /** 卸载时把子包链接一并清掉，否则下次装同名 mod 会撞上旧链接。 */
-function removeSubPackageLinks(profile: string, name: string): [boolean, string] {
-  const packDir = join(desktopPluginsRootLocal(), ...name.split('/'))
+function removeSubPackageLinks(profile: string, packDir: string): [boolean, string] {
+  const nmRoot = join(profilesRoot(), profile, 'node_modules')
   const subs = packSubPackages(packDir)
   if (subs.length === 0) return [true, '该 mod 没有子包']
   const removed: string[] = []
   for (const sub of subs) {
-    const p = join(profilesRoot(), profile, 'node_modules', ...sub.name.split('/'))
-    let present = false
-    try { lstatSync(p); present = true } catch { present = false }
-    if (!present) continue
-    rmSync(p, { recursive: true, force: true })
+    if (!isValidPackageName(sub.name)) continue
+    const p = assertInside(nmRoot, join(nmRoot, ...sub.name.split('/')), '子包链接')
+    let isLink = false
+    try { isLink = lstatSync(p).isSymbolicLink() } catch { continue }
+    if (!isLink) continue
+    rmSync(p, { force: true })
     removed.push(sub.name)
   }
   return [true, removed.length === 0 ? '子包链接不存在，跳过' : `已删除 ${removed.join('、')}`]
 }
 
+/** 解析已安装插件的真实目录：优先 profile node_modules（含本地开发软链），回退受管 desktop-plugins。 */
+export function resolveInstalledPluginDir(profile: string, name: string): string | null {
+  if (!isValidPackageName(name)) return null
+  const nmRoot = join(profilesRoot(), profile, 'node_modules')
+  const candidate = join(nmRoot, ...name.split('/'))
+  try {
+    const resolved = assertInside(nmRoot, candidate, '插件目录')
+    const real = realpathSync(resolved)
+    if (existsSync(join(real, 'package.json'))) return real
+  } catch { /* 回退 desktop-plugins */ }
+  try {
+    const desktopDir = assertInside(
+      desktopPluginsRootLocal(),
+      join(desktopPluginsRootLocal(), ...name.split('/')),
+      '托管插件目录',
+    )
+    if (existsSync(join(desktopDir, 'package.json'))) return desktopDir
+  } catch { /* 不存在 */ }
+  return null
+}
+
 function readPackageName(dir: string): string {
   try {
     const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as { name?: unknown }
-    if (typeof pkg.name === 'string' && pkg.name !== '') return pkg.name
-  } catch { /* 下面统一报错 */ }
+    if (typeof pkg.name === 'string' && pkg.name !== '') {
+      if (!isValidPackageName(pkg.name)) throw new Error(`非法包名：${pkg.name}`)
+      return pkg.name
+    }
+  } catch (e) {
+    if (e instanceof Error && e.message.startsWith('非法包名')) throw e
+    /* 下面统一报错 */
+  }
   throw new Error(`${dir}/package.json 读不到 name 字段`)
 }
 
@@ -402,73 +500,123 @@ export async function install(
   onOutput?: (line: string) => void,
 ): Promise<InstallOutcome> {
   const profile = args.profile ?? DEFAULT_PROFILE
-  const dir = await materialize(args.spec)
-  const name = readPackageName(dir)
-  linkRuntimeDeps(dir)
-  log(`安装插件 ${name}（来源 ${dir}，通道 ${args.channel}）`)
+  const staged = await stageSpec(args.spec)
+  let committed = false
+  let prevDir: string | null = null
+  let dir = staged.dir
 
-  // 互斥检查：两条通道对同一个包并存会造出重复 loader entry id，dsh 启动即崩
-  const manifest = readManifest(profile)
-  const alreadyOfficial = manifest !== null && Object.hasOwn(manifest.dependencies, name)
-  if (args.channel === 'injected' && alreadyOfficial) {
-    throw new Error(
-      `${name} 已经是官方装配态。两条通道对同一个包互斥 —— 同时存在会造出重复 `
-      + 'loader entry id，dsh 启动即崩。要改走热注入，请先卸载官方装配态。',
-    )
-  }
-  if (args.channel === 'official') {
+  try {
+    const name = readPackageName(staged.dir)
+    log(`安装插件 ${name}（来源 ${staged.dir}，通道 ${args.channel}）`)
+
+    // 先在暂存目录完成互斥与补丁兼容性检查 —— 不通过时绝不覆盖已有版本
+    const manifest = readManifest(profile)
+    const alreadyOfficial = manifest !== null && Object.hasOwn(manifest.dependencies, name)
+    if (args.channel === 'injected' && alreadyOfficial) {
+      throw new Error(
+        `${name} 已经是官方装配态。两条通道对同一个包互斥 —— 同时存在会造出重复 `
+        + 'loader entry id，dsh 启动即崩。要改走热注入，请先卸载官方装配态。',
+      )
+    }
+    if (args.channel === 'official') {
+      try {
+        const listed = await injector.list()
+        if (listed.entries.some((e) => e.name === name || e.id === name)) {
+          throw new Error(
+            `${name} 当前是运行时注入态。先重启后端让注入态清掉，再走官方装配 —— `
+            + '两者并存会造出重复 loader entry id。',
+          )
+        }
+      } catch (e) {
+        if (e instanceof Error && e.message.includes('重复 loader')) throw e
+        log('注入器不可用，跳过通道互斥核对')
+      }
+    }
+
+    const dryPatches = await corePatch.canApply(staged.dir)
+    const badDry = dryPatches.filter((r) => !r.ok)
+    if (badDry.length > 0) {
+      throw new Error(
+        `${String(badDry.length)} 处代码级补丁干跑未通过，已中止安装（未改动现有插件与运行时）：\n`
+        + badDry.map((r) => `  ${r.package}：${r.detail}`).join('\n'),
+      )
+    }
+
+    if (staged.isTemp) {
+      const res = await commitStaged(staged.dir, name)
+      dir = res.dir
+      prevDir = res.prev
+      committed = true
+    }
+
+    let newlyPatched = false
     try {
-      const listed = await injector.list()
-      if (listed.entries.some((e) => e.name === name || e.id === name)) {
+      linkRuntimeDeps(dir)
+
+      // 代码级补丁打在 dsh 运行时上（首次异步复制一份到 userData）。
+      const patched = await corePatch.apply(dir, onOutput)
+      const failed = patched.filter((r) => !r.ok)
+      if (failed.length > 0) {
         throw new Error(
-          `${name} 当前是运行时注入态。先重启后端让注入态清掉，再走官方装配 —— `
-          + '两者并存会造出重复 loader entry id。',
+          `${String(failed.length)} 处代码级补丁未能应用，已中止安装：\n`
+          + failed.map((r) => `  ${r.package}：${r.detail}`).join('\n'),
         )
       }
+      newlyPatched = patched.some((p) => p.ok && !p.detail.includes('跳过'))
+      if (patched.length > 0) {
+        onOutput?.(`${String(patched.length)} 处代码级补丁已应用并校验通过，重启后端后生效`)
+      }
+
+      if (args.channel === 'injected') {
+        const msg = await injector.inject(dir)
+        onOutput?.(msg)
+      } else {
+        await runDshPlugin(profile, ['add', dir], onOutput)
+      }
+
+      // 必须在通道安装之后 —— 官方通道是 `dsh plugin add` 跑 pnpm，
+      // pnpm 会重写 profile 的 node_modules，先链会被它抹掉
+      linkPackSubPackages(profile, dir, onOutput)
+
+      // 插件声明的路线写进 settings.yaml。放在通道安装之后：通道装失败就不该留下半套配置。
+      routes.apply(dir, onOutput)
+
+      if (prevDir !== null) {
+        rmSync(prevDir, { recursive: true, force: true })
+        prevDir = null
+      }
     } catch (e) {
-      // 注入器不可用时无法核对，放行但记录
-      if (e instanceof Error && e.message.includes('重复 loader')) throw e
-      log('注入器不可用，跳过通道互斥核对')
+      // 安装后半段失败：先撤回本次新打的代码级补丁，再还原旧版本或清理全新托管目录
+      if (newlyPatched) {
+        try { await corePatch.revert(dir) } catch { /* 忽略 */ }
+      }
+      if (committed) {
+        if (prevDir !== null && existsSync(prevDir)) {
+          try {
+            rmSync(dir, { recursive: true, force: true })
+            renameSync(prevDir, dir)
+            prevDir = null
+          } catch { /* 保留 prev 现场供人工恢复 */ }
+        } else {
+          try { rmSync(dir, { recursive: true, force: true }) } catch { /* 忽略 */ }
+        }
+      }
+      throw e
+    }
+
+    const steps = await verifyRecognition(name, dir, profile, args.channel)
+    const recognized = steps.every((s) => s.ok || s.skipped)
+    log(`安装收尾识别闭环：${recognized ? '全部通过' : '有步骤未通过'}`)
+    for (const s of steps) {
+      if (!s.ok && !s.skipped) log(`  未通过 · ${s.label}：${s.detail ?? '无详情'}`, 'stderr')
+    }
+
+    return { name, channel: args.channel as PluginChannel, steps, recognized }
+  } finally {
+    if (staged.isTemp && !committed) {
+      rmSync(staged.dir, { recursive: true, force: true })
     }
   }
-
-  // 代码级补丁打在 dsh 运行时上（不是 profile —— 核心包住在运行时里）。
-  // 首次会把运行时复制一份到 userData，之后 locate.ts 优先用那份。
-  const patched = await corePatch.apply(dir, onOutput)
-  const failed = patched.filter((r) => !r.ok)
-  if (failed.length > 0) {
-    throw new Error(
-      `${String(failed.length)} 处代码级补丁未能应用，已中止安装：\n`
-      + failed.map((r) => `  ${r.package}：${r.detail}`).join('\n'),
-    )
-  }
-  if (patched.length > 0) {
-    onOutput?.(`${String(patched.length)} 处代码级补丁已应用并校验通过，重启后端后生效`)
-  }
-
-  if (args.channel === 'injected') {
-    const msg = await injector.inject(dir)
-    onOutput?.(msg)
-  } else {
-    await runDshPlugin(profile, ['add', dir], onOutput)
-  }
-
-  // 必须在通道安装之后 —— 官方通道是 `dsh plugin add` 跑 pnpm，
-  // pnpm 会重写 profile 的 node_modules，先链会被它抹掉
-  linkPackSubPackages(profile, dir, onOutput)
-
-  // 插件声明的路线写进 settings.yaml。放在通道安装之后：通道装失败就不该留下半套配置。
-  // 同名路线已存在时不覆盖（可能是用户改过的），apply 会在输出里说明。
-  routes.apply(dir, onOutput)
-
-  const steps = await verifyRecognition(name, dir, profile, args.channel)
-  const recognized = steps.every((s) => s.ok || s.skipped)
-  log(`安装收尾识别闭环：${recognized ? '全部通过' : '有步骤未通过'}`)
-  for (const s of steps) {
-    if (!s.ok && !s.skipped) log(`  未通过 · ${s.label}：${s.detail ?? '无详情'}`, 'stderr')
-  }
-
-  return { name, channel: args.channel as PluginChannel, steps, recognized }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -476,11 +624,11 @@ export async function install(
 // ─────────────────────────────────────────────────────────────────────────────
 
 function injectorRegistryPath(): string {
-  return join(homedir(), '.dsh', 'super-injector', 'registry.json')
+  return join(dshHome(), 'super-injector', 'registry.json')
 }
 
 /**
- * 从注入器的持久化清单里移除条目。
+ * 从注入器的持久化清单里移除条目（按精确字段或路径段匹配，避免子串误删）。
  *
  * **这是最容易漏的一处** —— 不清它，重启后注入器会自动把包恢复注入，
  * 表现成「卸载了又回来」。
@@ -494,15 +642,19 @@ function removeFromInjectorRegistry(name: string): [boolean, string] {
   } catch (e) {
     return [false, `注入器清单解析失败，未改动：${e instanceof Error ? e.message : String(e)}`]
   }
-  const backup = `${file}.bak-${String(Date.now())}`
-  copyFileSync(file, backup)
+  const backup = backupWithRetention(file, 'bak-reg')
+
+  const matchesDir = (dirStr: string): boolean => {
+    const norm = dirStr.replace(/\\/g, '/').replace(/\/+$/, '')
+    return norm === name || norm.endsWith(`/${name}`)
+  }
 
   const matches = (v: unknown): boolean => {
-    if (typeof v === 'string') return v === name || v.includes(name)
+    if (typeof v === 'string') return v === name || matchesDir(v)
     if (v !== null && typeof v === 'object') {
       const o = v as Record<string, unknown>
       return o['name'] === name || o['id'] === name
-        || (typeof o['dir'] === 'string' && o['dir'].includes(name))
+        || (typeof o['dir'] === 'string' && matchesDir(o['dir']))
     }
     return false
   }
@@ -510,7 +662,7 @@ function removeFromInjectorRegistry(name: string): [boolean, string] {
   let removed = 0
   if (Array.isArray(doc)) {
     const kept = doc.filter((e) => { const m = matches(e); if (m) removed += 1; return !m })
-    writeFileSync(file, JSON.stringify(kept, null, 2), 'utf8')
+    writeFileAtomic(file, JSON.stringify(kept, null, 2))
   } else if (doc !== null && typeof doc === 'object') {
     const o = doc as Record<string, unknown>
     for (const key of Object.keys(o)) {
@@ -522,21 +674,21 @@ function removeFromInjectorRegistry(name: string): [boolean, string] {
         delete o[key]; removed += 1
       }
     }
-    writeFileSync(file, JSON.stringify(o, null, 2), 'utf8')
+    writeFileAtomic(file, JSON.stringify(o, null, 2))
   } else {
     return [false, '注入器清单格式不认识，未改动']
   }
   return removed === 0
     ? [true, '注入器清单里没有该条目']
-    : [true, `已移除 ${removed} 条（备份 ${backup}）`]
+    : [true, `已移除 ${removed} 条（备份 ${backup ?? '无'}）`]
 }
 
 /**
- * 从 patch 里删掉该 id 的全部条目（含卸载残留的 disabled）。
+ * 从 patch 里删掉该插件对应的全部条目（含 bundle insert id 与卸载残留的 disabled）。
  * @returns [是否成功, 说明]。**拒绝执行也算不成功** —— 报成成功会让用户
  *   以为清理干净了，重启后却发现条目还在。
  */
-function removeFromPatch(profile: string, name: string): [boolean, string] {
+function removeFromPatch(profile: string, name: string, extraIds: readonly string[] = []): [boolean, string] {
   const file = patch.patchPath(profile)
   if (!existsSync(file)) return [true, 'patch 文件不存在，跳过']
   if (patch.hasCustomTags(readFileSync(file, 'utf8'))) {
@@ -547,17 +699,23 @@ function removeFromPatch(profile: string, name: string): [boolean, string] {
     return [false, `patch 解析失败，未改动：${e instanceof Error ? e.message : String(e)}`]
   }
   const shortId = name.split('/').pop() ?? name
-  const kept = entries.filter((e) => e.id !== shortId && e.id !== name && e.name !== name)
+  const dropIds = new Set<string>([shortId, name, ...extraIds])
+  const kept = entries.filter((e) => {
+    const hitId = typeof e.id === 'string' && dropIds.has(e.id)
+    const hitName = e.name === name
+    return !hitId && !hitName
+  })
   if (kept.length === entries.length) return [true, 'patch 里没有该条目']
-  const backup = `${file}.bak-${String(Date.now())}`
-  copyFileSync(file, backup)
-  writeFileSync(file, kept.length === 0 ? '[]\n' : stringify(kept), 'utf8')
-  return [true, `已删除 ${entries.length - kept.length} 条（备份 ${backup}）`]
+  const backup = backupWithRetention(file, 'bak-patch')
+  writeFileAtomic(file, kept.length === 0 ? '[]\n' : stringify(kept))
+  return [true, `已删除 ${entries.length - kept.length} 条（备份 ${backup ?? '无'}）`]
 }
 
 /** 删掉 profile node_modules 里的链接/目录。 */
 function removeNodeModulesLink(profile: string, name: string): [boolean, string] {
-  const p = join(profilesRoot(), profile, 'node_modules', ...name.split('/'))
+  if (!isValidPackageName(name)) return [false, `非法包名：${name}`]
+  const nmRoot = join(profilesRoot(), profile, 'node_modules')
+  const p = assertInside(nmRoot, join(nmRoot, ...name.split('/')), '插件链接')
   // 符号链接指向的目标可能已不存在，existsSync 会跟随链接而返回 false，
   // 所以用 lstatSync 判断「链接本身在不在」
   let present = false
@@ -565,6 +723,16 @@ function removeNodeModulesLink(profile: string, name: string): [boolean, string]
   if (!present) return [true, '链接不存在，跳过']
   rmSync(p, { recursive: true, force: true })
   return [true, `已删除 ${p}`]
+}
+
+/** 仅清理位于受管 `desktop-plugins/` 下的副本目录，绝不动用户的本地开发目录。 */
+function removeManagedPluginDir(name: string): [boolean, string] {
+  if (!isValidPackageName(name)) return [false, `非法包名：${name}`]
+  const root = desktopPluginsRootLocal()
+  const p = assertInside(root, join(root, ...name.split('/')), '托管插件目录')
+  if (!existsSync(p)) return [true, '不在 desktop-plugins 托管目录里，跳过']
+  rmSync(p, { recursive: true, force: true })
+  return [true, `已删除托管副本 ${p}`]
 }
 
 export interface UninstallReport {
@@ -585,8 +753,13 @@ export async function uninstall(
 ): Promise<UninstallReport> {
   const profile = args.profile ?? DEFAULT_PROFILE
   const { name } = args
-  log(`卸载插件 ${name}（标记 + 清理，重启后生效）`)
+  if (!isValidPackageName(name)) throw new Error(`非法插件包名：${name}`)
+  log(`卸载插件 ${name}（profile=${profile}，标记 + 清理，重启后生效）`)
   const steps: UninstallReport['steps'] = []
+
+  // 在 dsh plugin remove 删除软链之前先解析真实插件目录（兼容本地开发目录插件）
+  const pluginDir = resolveInstalledPluginDir(profile, name)
+  const extraPatchIds = pluginDir === null ? [] : bundleEntryIds(pluginDir)
 
   const manifest = readManifest(profile)
   if (manifest !== null && Object.hasOwn(manifest.dependencies, name)) {
@@ -603,13 +776,10 @@ export async function uninstall(
     steps.push({ label: 'profile 依赖与 bundles', detail: '不在 dependencies 里，跳过', ok: true })
   }
 
-  // 代码级补丁也要撤 —— 不撤的话宿主代码一直带着改动，
-  // 而插件已经不在了，是最难排查的一种残留
-  const dirs = [join(desktopPluginsRootLocal(), ...name.split('/'))]
-  for (const d of dirs) {
-    if (!existsSync(join(d, 'package.json'))) continue
+  // 代码级补丁也要撤 —— 不撤的话宿主代码一直带着改动
+  if (pluginDir !== null && existsSync(join(pluginDir, 'package.json'))) {
     try {
-      const reverted = await corePatch.revert(d, onOutput)
+      const reverted = await corePatch.revert(pluginDir, onOutput)
       const bad = reverted.filter((r) => !r.ok)
       steps.push({
         label: '代码级补丁',
@@ -624,10 +794,9 @@ export async function uninstall(
     } catch (e) {
       steps.push({ label: '代码级补丁', detail: e instanceof Error ? e.message : String(e), ok: false })
     }
-    // 路线声明同理：插件走了，它写进 settings.yaml 的路线也该走，
-    // 否则模型选择器里留着几条永远 401 的路线
+    // 路线声明同理：插件走了，它写进 settings.yaml 的路线也该走
     try {
-      const gone = routes.revert(d, onOutput)
+      const gone = routes.revert(pluginDir, onOutput)
       const removed = gone.filter((r) => r.detail.startsWith('已'))
       steps.push({
         label: '路线声明',
@@ -645,9 +814,12 @@ export async function uninstall(
 
   for (const [label, fn] of [
     ['注入器 registry.json', () => removeFromInjectorRegistry(name)],
-    ['cordis.patch.yml 条目', () => removeFromPatch(profile, name)],
+    ['cordis.patch.yml 条目', () => removeFromPatch(profile, name, extraPatchIds)],
     ['node_modules 链接', () => removeNodeModulesLink(profile, name)],
-    ['子包 node_modules 链接', () => removeSubPackageLinks(profile, name)],
+    ['子包 node_modules 链接', () => pluginDir === null
+      ? [true, '未找到插件目录，跳过'] as [boolean, string]
+      : removeSubPackageLinks(profile, pluginDir)],
+    ['托管目录副本', () => removeManagedPluginDir(name)],
   ] as const) {
     try {
       const [ok, detail] = fn()
@@ -712,9 +884,9 @@ export function setEntriesDisabled(profile: string, ids: readonly string[], disa
       else entries[idx] = { ...e, disabled: false }
     }
   }
-  if (existsSync(file)) copyFileSync(file, `${file}.bak-${String(Date.now())}`)
+  backupWithRetention(file, 'bak-patch')
   mkdirSync(join(profilesRoot(), profile), { recursive: true })
-  writeFileSync(file, entries.length === 0 ? '[]\n' : stringify(entries), 'utf8')
+  writeFileAtomic(file, entries.length === 0 ? '[]\n' : stringify(entries))
   log(`${disabled ? '禁用' : '启用'} loader 条目：${ids.join('、')}（重启后生效）`)
 }
 
@@ -730,8 +902,9 @@ export function setDisabled(args: { name: string; disabled: boolean; profile?: s
   if (existsSync(file) && patch.hasCustomTags(readFileSync(file, 'utf8'))) {
     throw new Error('patch 含自定义 YAML 标签，拒绝自动改写 —— 请手动增删 disabled 条目')
   }
-  // bundle 型 mod 用它自己 patch 里声明的 entry id；拿不到才回退到包名末段
-  const declared = bundleEntryIds(pluginDirOf(args.name))
+  // bundle 型 mod 用它自己 patch 里声明的 entry id（兼容本地目录软链插件）；拿不到才回退到包名末段
+  const resolvedDir = resolveInstalledPluginDir(profile, args.name) ?? pluginDirOf(args.name)
+  const declared = bundleEntryIds(resolvedDir)
   if (declared.length > 0) {
     setEntriesDisabled(profile, declared, args.disabled)
     return `${args.disabled ? '已禁用' : '已启用'} ${declared.join('、')}，重启后端后生效`
@@ -752,9 +925,9 @@ export function setDisabled(args: { name: string; disabled: boolean; profile?: s
     else entries[idx] = { ...e, disabled: false }
   }
 
-  if (existsSync(file)) copyFileSync(file, `${file}.bak-${String(Date.now())}`)
+  backupWithRetention(file, 'bak-patch')
   mkdirSync(join(profilesRoot(), profile), { recursive: true })
-  writeFileSync(file, entries.length === 0 ? '[]\n' : stringify(entries), 'utf8')
+  writeFileAtomic(file, entries.length === 0 ? '[]\n' : stringify(entries))
   const verb = args.disabled ? '已禁用' : '已启用'
   log(`${verb} ${args.name}（重启后生效）`)
   return `${verb}，重启后端后生效`

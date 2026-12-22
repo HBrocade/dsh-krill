@@ -221,7 +221,7 @@ export function PluginsPanel(): React.JSX.Element {
                                   <div className="muted desc">
                                     宿主版本超出作者声明的适用范围（{c.appliesTo}）。仍会尝试应用 ——
                                     宿主升级往往不动被补丁的那几行，这时照常可用；
-                                    真打不上时 pnpm 会以 ERR_PNPM_PATCH_FAILED 挡下安装，不会留下半成品。
+                                    真打不上时 patch 干跑会直接挡下安装，不会留下半成品。
                                   </div>
                                 ) : c.reason !== null ? (
                                   <div className="muted desc">{c.reason}</div>
@@ -264,15 +264,15 @@ export function PluginsPanel(): React.JSX.Element {
                       <button className="btn btn-sm" disabled={busy !== null || e.pendingRemoval}
                         title={e.disabled ? '启用（重启后生效）' : '禁用（重启后生效）'}
                         onClick={() => {
-                          void act(`dis:${e.name}`,
-                            () => window.dsh['plugins:setDisabled']({ name: e.name, disabled: !e.disabled }),
+                          void act(`dis:${e.profile}/${e.name}`,
+                            () => window.dsh['plugins:setDisabled']({ name: e.name, disabled: !e.disabled, profile: e.profile }),
                             (v) => String(v))
                         }}>{e.disabled ? '启用' : '禁用'}</button>
                       <button className="btn btn-sm btn-danger" disabled={busy !== null || e.pendingRemoval}
-                        title="清理四处残留并标记卸载，重启后生效"
+                        title="清理残留并标记卸载，重启后生效"
                         onClick={() => {
-                          void act(`rm:${e.name}`,
-                            () => window.dsh['plugins:uninstall']({ name: e.name }),
+                          void act(`rm:${e.profile}/${e.name}`,
+                            () => window.dsh['plugins:uninstall']({ name: e.name, profile: e.profile }),
                             (v) => String(v))
                         }}>{e.pendingRemoval ? '待重启' : '卸载'}</button>
                     </td>
