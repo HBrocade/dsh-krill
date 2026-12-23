@@ -11,6 +11,7 @@ import {
   reloadApp, focusWindow, getShellContents, getWindow, captureViews, waitAppLoaded,
 } from './window/shell-window.ts'
 import { createTray, refreshTray, setUpdateReport } from './window/tray.ts'
+import * as mascot from './window/mascot-view.ts'
 import * as updates from './update/index.ts'
 import * as plugins from './plugins/index.ts'
 import * as bridge from './bridge/server.ts'
@@ -87,6 +88,15 @@ function registerIpc(): void {
   ipcMain.handle('view:setBounds', (_e, rect: Rect) => { setAppBounds(rect) })
   ipcMain.handle('view:setVisible', (_e, visible: boolean) => { setAppVisible(visible) })
   ipcMain.handle('view:reload', () => { reloadApp() })
+
+  ipcMain.handle('mascot:state', () => mascot.getMascotState())
+  ipcMain.handle('mascot:setVisible', (_e, visible: boolean) => mascot.setMascotVisible(visible))
+  ipcMain.handle('mascot:setLayout', (_e, size: Parameters<typeof mascot.setMascotLayout>[0]) => mascot.setMascotLayout(size))
+  ipcMain.handle('mascot:dragStart', () => { mascot.dragStart() })
+  ipcMain.handle('mascot:dragMove', (_e, args: { dx: number; dy: number }) => mascot.dragMove(args))
+  ipcMain.handle('mascot:dragEnd', (_e, args: { dx: number; dy: number }) => mascot.dragEnd(args))
+  ipcMain.handle('mascot:popOut', () => mascot.popOutMascot())
+  ipcMain.handle('mascot:snapToEdge', (_e, edge: Parameters<typeof mascot.snapMascotToEdge>[0]) => mascot.snapMascotToEdge(edge))
 
   ipcMain.handle('backend:status', () => backend.getStatus())
   ipcMain.handle('backend:restart', () => guard(async () => {

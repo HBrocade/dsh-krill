@@ -14,6 +14,10 @@ import { pathToFileURL } from 'node:url'
 import { log } from '../backend/log-ring.ts'
 import { originOf } from '../backend/ready-url.ts'
 import * as activeSession from './active-session.ts'
+import {
+  attachMascotView, raiseMascotView, relayoutMascotView,
+  disposeMascotView, getMascotView, getMascotState,
+} from './mascot-view.ts'
 import type { Rect } from '@shared/ipc'
 
 let win: BaseWindow | null = null
@@ -91,27 +95,34 @@ export function createWindow(): BaseWindow {
   const devUrl = process.env['ELECTRON_RENDERER_URL']
   const devOrigin = originOf(devUrl ?? null)
   const rendererHref = pathToFileURL(join(__dirname, '../renderer/index.html')).href
+  const isShellInternal = (url: string): boolean => url.startsWith('devtools://')
+    || (devOrigin !== null && originOf(url) === devOrigin)
+    || url === rendererHref
+    || url.startsWith(`${rendererHref}#`)
+    || url.startsWith(`${rendererHref}?`)
   if (devUrl !== undefined && devUrl !== '') {
     void shellView.webContents.loadURL(devUrl)
   } else {
     void shellView.webContents.loadFile(join(__dirname, '../renderer/index.html'))
   }
-  fenceNavigation(shellView, (url) => url.startsWith('devtools://')
-    || (devOrigin !== null && originOf(url) === devOrigin)
-    || url === rendererHref
-    || url.startsWith(`${rendererHref}#`)
-    || url.startsWith(`${rendererHref}?`))
+  fenceNavigation(shellView, isShellInternal)
+
+  attachMascotView(win, () => shellView?.webContents ?? null, (mv) => {
+    fenceNavigation(mv, isShellInternal)
+  })
 
   const layout = (): void => {
     if (win === null || win.isDestroyed() || shellView === null) return
     const b = win.contentView.getBounds()
     shellView.setBounds({ x: 0, y: 0, width: b.width, height: b.height })
     applyAppBounds()
+    relayoutMascotView(win)
   }
   win.on('resize', layout)
   layout()
 
   win.on('closed', () => {
+    disposeMascotView()
     win = null
     shellView = null
     appView = null
@@ -127,6 +138,7 @@ export function attachApp(url: string): void {
   if (win === null || win.isDestroyed()) return
   if (appView !== null && appUrl === url) {
     applyAppBounds()
+    raiseMascotView(win)
     return
   }
   appUrl = url
@@ -150,6 +162,7 @@ export function attachApp(url: string): void {
   }
   void appView.webContents.loadURL(url)
   applyAppBounds()
+  raiseMascotView(win)
 }
 
 /** 后端停了就把 SPA 摘掉，别让用户对着一张已经失效的页面点。 */
@@ -263,5 +276,6 @@ export async function captureViews(prefix: string): Promise<string[]> {
   }
   await grab(shellView, 'shell')
   await grab(appView, 'app')
+  if (getMascotState().visible) await grab(getMascotView(), 'mascot')
   return out
 }
