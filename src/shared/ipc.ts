@@ -28,6 +28,31 @@ export interface AppInfo {
 export interface Rect { x: number; y: number; width: number; height: number }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// 全局自由悬浮看板娘（顶层透明 WebContentsView）
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** 看板娘允许贴边吸附的窗口边缘（顶部是工具栏与红绿灯，不吸附）。 */
+export type MascotEdge = 'left' | 'right' | 'bottom'
+
+export interface MascotState {
+  visible: boolean
+  /** 贴边态所在边；null 表示自由全身悬浮态 */
+  edge: MascotEdge | null
+  /** 气泡是否应改在角色下方展开（靠窗顶空间不足时） */
+  bubbleBelow: boolean
+  /** 拖拽进入吸边感应区时的目标边，供渲染层给出发光提示 */
+  snapHint: MascotEdge | null
+}
+
+export interface MascotLayoutSize {
+  /** 角色本体矩形宽高（不含气泡区） */
+  width: number
+  height: number
+  /** 当前需要向上或向下额外扩展的气泡区高度；无气泡传 0 */
+  bubbleHeight: number
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // 后端（dsh web 子进程）
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -669,6 +694,15 @@ export interface InvokeMap {
   'view:setVisible': (visible: boolean) => void
   'view:reload': () => void
 
+  'mascot:state': () => MascotState
+  'mascot:setVisible': (visible: boolean) => MascotState
+  'mascot:setLayout': (size: MascotLayoutSize) => MascotState
+  'mascot:dragStart': () => void
+  'mascot:dragMove': (args: { dx: number; dy: number }) => MascotState
+  'mascot:dragEnd': (args: { dx: number; dy: number }) => MascotState
+  'mascot:popOut': () => MascotState
+  'mascot:snapToEdge': (edge: MascotEdge) => MascotState
+
   'backend:status': () => BackendStatus
   'backend:restart': () => OpResult
   'backend:stop': () => OpResult
@@ -726,6 +760,8 @@ export interface EventMap {
   'discover:changed': DiscoverState
   /** 会话切换、或当前会话有新消息落盘时推送 */
   'usage:changed': UsageReport
+  /** 看板娘可见性、贴边状态或吸附提示变更 */
+  'mascot:changed': MascotState
   /** 主进程要求渲染层切到某个面板（托盘菜单点击等） */
   'nav:goto': { panel: string }
 }
@@ -733,6 +769,9 @@ export interface EventMap {
 export const INVOKE_CHANNELS = [
   'app:info', 'app:openLogDir', 'app:openExternal',
   'view:setBounds', 'view:setVisible', 'view:reload',
+  'mascot:state', 'mascot:setVisible', 'mascot:setLayout',
+  'mascot:dragStart', 'mascot:dragMove', 'mascot:dragEnd',
+  'mascot:popOut', 'mascot:snapToEdge',
   'backend:status', 'backend:restart', 'backend:stop',
   'log:tail',
   'update:state', 'update:check', 'update:upgradeCli', 'update:pullSourceRepo',
@@ -751,7 +790,7 @@ export const INVOKE_CHANNELS = [
 export const EVENT_CHANNELS = [
   'backend:changed', 'log:line', 'update:changed',
   'plugins:changed', 'bridge:changed', 'nav:goto', 'usage:changed', 'catalog:changed',
-  'discover:changed',
+  'discover:changed', 'mascot:changed',
 ] as const satisfies ReadonlyArray<keyof EventMap>
 
 /** preload 在 window.dsh 上暴露的形状。 */

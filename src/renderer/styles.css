@@ -23,12 +23,20 @@
 
 * { box-sizing: border-box; }
 html, body, #root { height: 100%; margin: 0; }
-body {
+html:not(.mascot-window) body {
   background: var(--bg);
+}
+body {
   color: var(--text);
   font: 13px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
   overflow: hidden;
   user-select: none;
+}
+html.mascot-window,
+html.mascot-window body,
+html.mascot-window #root {
+  background: transparent !important;
+  overflow: hidden;
 }
 
 .shell { display: flex; height: 100%; }
@@ -41,7 +49,11 @@ body {
   background: var(--bg-sunken);
   border-right: 1px solid var(--line);
   display: flex; flex-direction: column;
-  padding-top: 50px; /* 给 macOS 红绿灯让位：灯底边在 31px，下面再留 19px 呼吸 */
+}
+/* 给 macOS 红绿灯让位：灯底边在 31px，下面再留 19px 呼吸；仅此 50px 为窗口拖拽区 */
+.sidebar-drag {
+  flex: none;
+  height: 50px;
   -webkit-app-region: drag;
 }
 .brand {
@@ -114,7 +126,7 @@ body {
 /* SPA 的落位区：这个 div 只负责量尺寸，真正的内容是主进程挂上来的 WebContentsView */
 .app-slot { flex: 1; min-width: 0; min-height: 0; }
 
-.panel { flex: 1; min-height: 0; overflow: auto; padding: 26px 30px 40px; user-select: text; }
+.panel { flex: 1; min-width: 0; min-height: 0; overflow: auto; padding: 26px 30px 40px; user-select: text; }
 .panel-head { margin: 0 0 4px; font-size: 17px; font-weight: 650; letter-spacing: .01em; }
 .panel-sub { margin: 0 0 22px; color: var(--text-faint); font-size: 12.5px; }
 
@@ -284,13 +296,13 @@ body {
 .topbar {
   flex: none;
   background: var(--bg-sunken); border-bottom: 1px solid var(--line);
-  -webkit-app-region: drag;
 }
 .topbar-row {
   height: var(--topbar-h);
   display: flex; align-items: center; gap: 14px;
   padding: 0 12px 0 16px;
   font-size: 12px; white-space: nowrap;
+  -webkit-app-region: drag;
 }
 /* drag 区里的元素收不到鼠标：能点的、带 title 提示的都得单独挖出来 */
 .topbar button, .tb-delta, .tb-err, .topbar-detail { -webkit-app-region: no-drag; }
@@ -399,7 +411,7 @@ body {
 
 /* ── 插件检索轨道 ────────────────────────────────────────────────────────── */
 /* 插件面板是「左边一列内容 + 右边一条轨道」，所以要多一层横向容器 */
-.panel-row { flex: 1; min-height: 0; display: flex; }
+.panel-row { flex: 1; min-width: 0; min-height: 0; display: flex; }
 .panel-row > .panel { min-width: 0; }
 
 /* 行为与左侧栏那条轨道一致：默认收窄，点一下展开，宽度做过渡 */
@@ -453,4 +465,299 @@ body {
   background: var(--bg-raise); border: 1px solid var(--line-soft);
   font: 11px/1.6 "SF Mono", ui-monospace, Menlo, monospace;
   white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow: auto;
+}
+
+/* ── 顶栏看板娘按钮 ──────────────────────────────────────────────────────── */
+.tb-mascot {
+  display: inline-flex; align-items: center; gap: 5px;
+  height: 26px; padding: 0 9px; border-radius: 7px;
+  background: none; border: 1px solid transparent;
+  color: var(--text-faint); font: inherit; font-size: 12px; cursor: pointer;
+  transition: background .12s ease, border-color .12s ease, color .12s ease;
+}
+.tb-mascot:hover { background: #10141D; border-color: var(--line-soft); color: var(--text); }
+.tb-mascot.active {
+  background: rgba(251,191,36,.08);
+  border-color: rgba(251,191,36,.24);
+  color: var(--text);
+}
+.tb-mascot-dot {
+  width: 5px; height: 5px; border-radius: 50%;
+  background: var(--text-faint); opacity: .55;
+  transition: background .12s ease, opacity .12s ease, box-shadow .12s ease;
+}
+.tb-mascot.active .tb-mascot-dot {
+  background: var(--amber); opacity: 1;
+  box-shadow: 0 0 6px rgba(251,191,36,.55);
+}
+
+/* ── 全局自由悬浮看板娘（透明 WebContentsView）────────────────────────── */
+.mo-root {
+  position: fixed; inset: 0;
+  display: flex; flex-direction: column;
+  justify-content: flex-end; align-items: center;
+  background: transparent;
+  overflow: hidden;
+  user-select: none;
+  -webkit-app-region: no-drag;
+}
+.mo-root.bubble-below { flex-direction: column-reverse; justify-content: flex-start; }
+
+/* 贴边态：让探头图片严格贴合被吸附的窗口边缘 */
+.mo-root.edge-bottom { justify-content: flex-end; align-items: center; }
+.mo-root.edge-left   { justify-content: center; align-items: flex-start; }
+.mo-root.edge-right  { justify-content: center; align-items: flex-end; }
+
+/* 拖拽进入吸附感应区时的琥珀流光提示边 */
+.mo-snap-hint {
+  position: fixed; z-index: 20; pointer-events: none;
+  background: linear-gradient(90deg, rgba(251,191,36,.85), rgba(252,211,77,.95), rgba(251,191,36,.85));
+  box-shadow: 0 0 12px rgba(251,191,36,.75);
+}
+.mo-snap-hint.hint-bottom { left: 10px; right: 10px; bottom: 0; height: 3px; border-radius: 3px 3px 0 0; }
+.mo-snap-hint.hint-left   { top: 10px; bottom: 10px; left: 0; width: 3px; border-radius: 0 3px 3px 0; background: linear-gradient(180deg, rgba(251,191,36,.85), rgba(252,211,77,.95), rgba(251,191,36,.85)); }
+.mo-snap-hint.hint-right  { top: 10px; bottom: 10px; right: 0; width: 3px; border-radius: 3px 0 0 3px; background: linear-gradient(180deg, rgba(251,191,36,.85), rgba(252,211,77,.95), rgba(251,191,36,.85)); }
+
+/* 气泡扩展槽（向上或向下展开，角色本体零漂移） */
+.mo-bubble-slot {
+  flex: none;
+  width: 100%;
+  display: flex; justify-content: center;
+  padding: 4px 6px;
+  z-index: 12;
+}
+.mo-bubble-slot.above { height: 78px; align-items: flex-end; padding-bottom: 8px; }
+.mo-root.edge-bottom .mo-bubble-slot.above { height: 68px; }
+.mo-bubble-slot.below { height: 78px; align-items: flex-start; padding-top: 8px; }
+
+.mo-bubble {
+  position: relative;
+  max-width: 100%;
+  padding: 6px 9px;
+  border-radius: 10px;
+  border: 1px solid rgba(251,191,36,.34);
+  background: rgba(12,16,25,.92);
+  box-shadow: 0 6px 18px rgba(0,0,0,.42);
+  color: var(--text);
+  font: inherit; font-size: 11px; line-height: 1.45;
+  text-align: left;
+  cursor: pointer;
+  animation: mascot-bubble-in .18s cubic-bezier(.22,1,.36,1);
+}
+.mo-bubble:hover { border-color: rgba(251,191,36,.58); }
+.mo-bubble::after {
+  content: '';
+  position: absolute; left: 50%;
+  width: 7px; height: 7px;
+  background: rgba(12,16,25,.92);
+  transform: translateX(-50%) rotate(45deg);
+}
+.mo-bubble-slot.above .mo-bubble::after {
+  bottom: -4.5px;
+  border-right: 1px solid rgba(251,191,36,.34);
+  border-bottom: 1px solid rgba(251,191,36,.34);
+  background: linear-gradient(315deg, rgba(12,16,25,.92) 50%, transparent 51%);
+}
+.mo-bubble-slot.below .mo-bubble::after {
+  top: -4.5px;
+  border-left: 1px solid rgba(251,191,36,.34);
+  border-top: 1px solid rgba(251,191,36,.34);
+  background: linear-gradient(135deg, rgba(12,16,25,.92) 50%, transparent 51%);
+}
+
+/* 角色互动舞台 */
+.mo-stage {
+  --mx: 0;
+  --my: 0;
+  position: relative;
+  flex: none;
+  display: flex; align-items: flex-end; justify-content: center;
+  width: 164px; height: 274px;
+  cursor: grab;
+  touch-action: none;
+}
+.mo-root.is-dragging .mo-stage { cursor: grabbing; }
+.mo-stage.peek-bottom { width: 140px; height: 104px; align-items: flex-end; justify-content: center; }
+.mo-stage.peek-left   { width: 104px; height: 140px; align-items: center; justify-content: flex-start; }
+.mo-stage.peek-right  { width: 104px; height: 140px; align-items: center; justify-content: flex-end; }
+
+/* 悬停才浮现的极简工具胶囊，平时 100% 纯透明悬浮 */
+.mo-tools {
+  position: absolute; top: 4px; left: 50%; transform: translateX(-50%) translateY(-2px);
+  z-index: 15;
+  display: inline-flex; align-items: center; gap: 2px;
+  padding: 2px 3px;
+  border-radius: 999px;
+  border: 1px solid rgba(255,255,255,.12);
+  background: rgba(11,14,21,.86);
+  backdrop-filter: blur(8px);
+  box-shadow: 0 4px 14px rgba(0,0,0,.45);
+  opacity: 0; pointer-events: none;
+  transition: opacity .15s ease, transform .15s ease;
+  white-space: nowrap;
+}
+.mo-stage:hover .mo-tools,
+.mo-tools:focus-within {
+  opacity: 1; pointer-events: auto;
+  transform: translateX(-50%) translateY(0);
+}
+.mo-tool-btn {
+  border: 0; background: transparent;
+  padding: 2px 7px; border-radius: 999px;
+  color: var(--text-dim);
+  font: inherit; font-size: 10.5px; line-height: 1.45;
+  cursor: pointer;
+}
+.mo-tool-btn:hover { background: rgba(251,191,36,.16); color: #FCD34D; }
+
+/* 角色图形层 */
+.mo-figure {
+  position: relative;
+  display: flex; align-items: flex-end; justify-content: center;
+  width: 100%; height: 100%;
+  transform-origin: 50% 96%;
+  transform:
+    translate3d(calc(var(--mx) * 2.5px), calc(var(--my) * 1.5px), 0)
+    rotate(calc(var(--mx) * 1deg));
+  transition: transform .16s ease-out;
+  pointer-events: none;
+}
+.mo-root.is-peek .mo-figure {
+  transform: none;
+  transition: transform .18s cubic-bezier(.22,1,.36,1);
+}
+.mo-root.edge-bottom .mo-stage:hover .mo-figure { transform: translateY(-6px); }
+.mo-root.edge-left   .mo-stage:hover .mo-figure { transform: translateX(6px); }
+.mo-root.edge-right  .mo-stage:hover .mo-figure { transform: translateX(-6px); }
+
+.mo-img { display: block; pointer-events: none; user-select: none; }
+.mo-img.full-img {
+  max-width: 152px; max-height: 238px;
+  width: auto; height: auto;
+  object-fit: contain;
+  filter: drop-shadow(0 6px 12px rgba(0,0,0,.45));
+  transform-origin: 50% 98%;
+  animation: mascot-breathe 4.4s ease-in-out infinite;
+}
+.mo-img.full-img.custom { border-radius: 10px; }
+.mo-figure.mood-sleepy .mo-img.full-img {
+  animation: mascot-sleep-sway 5.8s ease-in-out infinite;
+  filter: drop-shadow(0 6px 12px rgba(0,0,0,.45)) brightness(.9);
+}
+.mo-figure.motion-pat .mo-img.full-img { animation: mascot-pat .5s cubic-bezier(.22,1,.36,1); }
+.mo-figure.motion-poke .mo-img.full-img { animation: mascot-poke .36s cubic-bezier(.22,1,.36,1); }
+.mo-figure.motion-wiggle .mo-img.full-img { animation: mascot-wiggle .54s ease-in-out; }
+.mo-figure.motion-wake .mo-img.full-img { animation: mascot-wake .44s cubic-bezier(.22,1,.36,1); }
+
+/* 猫猫探头图尺寸与贴边旋转（原图 360×285，齐平脸颊边线距图底 18px ≈ 6.3%）。
+   显示 124×98 时齐平切边位于图底上方 6px：静置时正好贴死窗口边缘 0px，悬停探出 6px 露出小手指。 */
+.mo-img.peek-img {
+  width: 124px; height: 98px;
+  filter: drop-shadow(0 2px 8px rgba(0,0,0,.48));
+}
+.mo-figure.peek-fig-bottom { align-items: flex-end; justify-content: center; }
+.mo-img.peek-img-bottom { width: 124px; height: 98px; transform: translateY(6px); }
+
+.mo-figure.peek-fig-right { position: relative; }
+.mo-img.peek-img-right {
+  position: absolute; left: 50%; top: 50%;
+  width: 124px; height: 98px;
+  margin-left: -62px; margin-top: -49px;
+  /* 逆时针 90°：原图底边朝右贴向右边缘（中心 x=52, 旋转后宽 98 → 右移 9px 使齐平切边对齐 x=104） */
+  transform: translateX(9px) rotate(-90deg);
+}
+.mo-figure.peek-fig-left { position: relative; }
+.mo-img.peek-img-left {
+  position: absolute; left: 50%; top: 50%;
+  width: 124px; height: 98px;
+  margin-left: -62px; margin-top: -49px;
+  /* 顺时针 90°：原图底边朝左贴向左边缘（中心 x=52, 旋转后宽 98 → 左移 9px 使齐平切边对齐 x=0） */
+  transform: translateX(-9px) rotate(90deg);
+}
+
+.mo-particles { position: absolute; inset: 0; pointer-events: none; z-index: 16; }
+.mascot-particle {
+  position: absolute;
+  font-size: 14px; font-weight: 600;
+  transform: translate(-50%, -50%);
+  animation: mascot-particle-rise 1.1s ease-out forwards;
+}
+.mascot-particle.p-amber { color: var(--amber); text-shadow: 0 0 8px rgba(251,191,36,.5); }
+.mascot-particle.p-steel { color: var(--steel); }
+.mascot-particle.p-rose  { color: #FDA4AF; text-shadow: 0 0 8px rgba(248,113,113,.4); }
+
+.mo-zzz {
+  position: absolute; right: 16px; top: 34px; z-index: 14;
+  pointer-events: none;
+  color: var(--steel); font-family: ui-rounded, "PingFang SC", sans-serif; font-weight: 600;
+}
+.mo-zzz span {
+  position: absolute; right: 0; bottom: 0;
+  opacity: 0;
+  animation: mascot-zzz 2.8s ease-in-out infinite;
+}
+.mo-zzz .z1 { font-size: 11px; animation-delay: 0s; }
+.mo-zzz .z2 { font-size: 13px; animation-delay: .85s; }
+.mo-zzz .z3 { font-size: 16px; animation-delay: 1.7s; }
+
+.mo-drop-mask {
+  position: fixed; inset: 4px; z-index: 30;
+  display: flex; align-items: center; justify-content: center;
+  border: 1.5px dashed rgba(251,191,36,.75);
+  border-radius: 12px;
+  background: rgba(8,10,16,.76);
+  color: #FCD34D; font-size: 12px; font-weight: 500;
+  pointer-events: none;
+}
+
+@keyframes mascot-breathe {
+  0%, 100% { transform: scale(1) translateY(0); }
+  50%      { transform: scale(1.012, 1.016) translateY(-2px); }
+}
+@keyframes mascot-sleep-sway {
+  0%, 100% { transform: rotate(-1.5deg) translateY(1px); }
+  50%      { transform: rotate(1.5deg) translateY(3px); }
+}
+@keyframes mascot-pat {
+  0%   { transform: scale(1, 1); }
+  30%  { transform: scale(1.05, 0.93) translateY(3px); }
+  65%  { transform: scale(0.98, 1.03) translateY(-3px); }
+  100% { transform: scale(1, 1); }
+}
+@keyframes mascot-poke {
+  0%   { transform: scale(1, 1); }
+  35%  { transform: scale(0.96, 1.04) translateY(-5px); }
+  70%  { transform: scale(1.02, 0.98) translateY(1px); }
+  100% { transform: scale(1, 1); }
+}
+@keyframes mascot-wiggle {
+  0%, 100% { transform: translateX(0) rotate(0); }
+  20%      { transform: translateX(-5px) rotate(-2deg); }
+  40%      { transform: translateX(5px) rotate(2deg); }
+  60%      { transform: translateX(-4px) rotate(-1.5deg); }
+  80%      { transform: translateX(3px) rotate(1deg); }
+}
+@keyframes mascot-wake {
+  0%   { transform: scale(0.97, 0.94) translateY(4px); }
+  45%  { transform: scale(1.04, 1.05) translateY(-6px); }
+  100% { transform: scale(1, 1) translateY(0); }
+}
+@keyframes mascot-bubble-in {
+  from { opacity: 0; transform: translateY(5px) scale(.96); }
+  to   { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes mascot-particle-rise {
+  0%   { opacity: 0; transform: translate(-50%, -50%) scale(.7); }
+  20%  { opacity: 1; transform: translate(-50%, -75%) scale(1); }
+  100% { opacity: 0; transform: translate(calc(-50% + var(--dx, 0px)), -44px) scale(1.1); }
+}
+@keyframes mascot-zzz {
+  0%   { opacity: 0; transform: translate(0, 6px) scale(.85); }
+  25%  { opacity: .85; }
+  100% { opacity: 0; transform: translate(11px, -30px) scale(1.1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mo-img.full-img, .mo-zzz span { animation: none; }
+  .mo-figure, .mo-tools { transition: none; }
 }

@@ -8,7 +8,17 @@ import { app } from 'electron'
 import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { homedir } from 'node:os'
-import type { BridgeConfig } from '@shared/ipc'
+import type { BridgeConfig, MascotEdge } from '@shared/ipc'
+
+export interface MascotConfig {
+  visible: boolean
+  edge: MascotEdge | null
+  /** 自由态下相对可活动区域的比例（0~1），窗口缩放时保持相对落位 */
+  rx: number
+  ry: number
+  /** 贴边态沿该边的位置比例（0~1） */
+  edgePos: number
+}
 
 export interface DesktopConfig {
   /** 自动检查更新的间隔（小时）；<=0 关闭定时，只留手动 */
@@ -44,6 +54,8 @@ export interface DesktopConfig {
    * 实测同一个包走本机代理 0.74MB/s，直连 1.24MB/s。
    */
   npmProxy: string
+  /** 悬浮看板娘的显隐、贴边态与相对坐标 */
+  mascot: MascotConfig
 }
 
 const DEFAULTS: DesktopConfig = {
@@ -64,6 +76,13 @@ const DEFAULTS: DesktopConfig = {
   lastPanel: 'chat',
   npmRegistry: '',
   npmProxy: '',
+  mascot: {
+    visible: true,
+    edge: null,
+    rx: 0.96,
+    ry: 0.96,
+    edgePos: 0.72,
+  },
 }
 
 let cache: DesktopConfig | null = null
@@ -97,7 +116,20 @@ function merge(raw: unknown): DesktopConfig {
       ? bridgeRaw['requireToken']
       : DEFAULTS.bridge.requireToken,
   }
-  return { ...DEFAULTS, ...r, bridge }
+  const mascotRaw = (r.mascot ?? {}) as Record<string, unknown>
+  const rawEdge = mascotRaw['edge']
+  const edge: MascotEdge | null =
+    rawEdge === 'left' || rawEdge === 'right' || rawEdge === 'bottom' ? rawEdge : null
+  const clampUnit = (val: unknown, fallback: number): number =>
+    typeof val === 'number' && Number.isFinite(val) ? Math.max(0, Math.min(1, val)) : fallback
+  const mascot: MascotConfig = {
+    visible: typeof mascotRaw['visible'] === 'boolean' ? mascotRaw['visible'] : DEFAULTS.mascot.visible,
+    edge,
+    rx: clampUnit(mascotRaw['rx'], DEFAULTS.mascot.rx),
+    ry: clampUnit(mascotRaw['ry'], DEFAULTS.mascot.ry),
+    edgePos: clampUnit(mascotRaw['edgePos'], DEFAULTS.mascot.edgePos),
+  }
+  return { ...DEFAULTS, ...r, bridge, mascot }
 }
 
 export function loadConfig(): DesktopConfig {

@@ -52,7 +52,13 @@ function ModelRow({ m }: { m: ModelUsage }): React.JSX.Element {
   )
 }
 
-export function UsageBar(): React.JSX.Element {
+export function UsageBar({
+  mascotVisible,
+  onToggleMascot,
+}: {
+  mascotVisible: boolean
+  onToggleMascot: () => void
+}): React.JSX.Element {
   const [r, setR] = useState<UsageReport | null>(null)
   const [busy, setBusy] = useState(false)
   const [showBalance, setShowBalance] = useState(false)
@@ -107,6 +113,19 @@ export function UsageBar(): React.JSX.Element {
             onRefresh={refresh}
           />
         ) : null}
+        <button
+          className={`tb-mascot${mascotVisible ? ' active' : ''}`}
+          onClick={onToggleMascot}
+          aria-pressed={mascotVisible}
+          title={mascotVisible ? '隐藏看板娘' : '显示看板娘'}
+        >
+          <span className="tb-mascot-dot" aria-hidden />
+          <svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor"
+               strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+            <path d="M10 3l1.6 4.4L16 9l-4.4 1.6L10 15l-1.6-4.4L4 9l4.4-1.6z" />
+          </svg>
+          <span>看板娘</span>
+        </button>
       </div>
       {rep !== null && open ? <Detail rep={rep} note={note} /> : null}
     </header>

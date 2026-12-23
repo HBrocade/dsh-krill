@@ -41,6 +41,8 @@ export function Sidebar(props: {
   }
   return (
     <nav className={`sidebar${rail ? ' rail' : ''}`}>
+      {/* 只把顶部 50px 红绿灯区留作窗口拖拽把手，避免整条侧栏拦截左侧贴边看板娘的拖拽 */}
+      <div className="sidebar-drag" aria-hidden />
       <div className="brand">
         <BrandMark />
         <span className="brand-text">Krill</span>

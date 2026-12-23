@@ -13,16 +13,25 @@ const VALID_PANELS = new Set<PanelId>(['chat', 'plugins', 'providers', 'updates'
 export function App(): React.JSX.Element {
   const [panel, setPanel] = useState<PanelId>('chat')
   const [backend, setBackend] = useState<BackendStatus | null>(null)
+  const [mascotVisible, setMascotVisible] = useState(true)
   const slotRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     void window.dsh['backend:status']().then(setBackend)
+    void window.dsh['mascot:state']().then((st) => { setMascotVisible(st.visible) })
     const off = window.dsh.on('backend:changed', setBackend)
+    const offMascot = window.dsh.on('mascot:changed', (st) => { setMascotVisible(st.visible) })
     const offNav = window.dsh.on('nav:goto', ({ panel: p }) => {
       setPanel(VALID_PANELS.has(p as PanelId) ? (p as PanelId) : 'chat')
     })
-    return () => { off(); offNav() }
+    return () => { off(); offMascot(); offNav() }
   }, [])
+
+  const toggleMascot = useCallback(() => {
+    void window.dsh['mascot:setVisible'](!mascotVisible).then((st) => {
+      setMascotVisible(st.visible)
+    })
+  }, [mascotVisible])
 
   /**
    * 把 SPA 落位区的矩形上报给主进程。
@@ -56,7 +65,7 @@ export function App(): React.JSX.Element {
       <div className="main">
         {/* 顶栏在 slot 上面：SPA 只盖 slot 那块矩形，顶栏露在外面才拖得动窗口。
             明细展开时 slot 变矮，ResizeObserver 跟着把 SPA 往下挪，不用主进程配合 */}
-        <UsageBar />
+        <UsageBar mascotVisible={mascotVisible} onToggleMascot={toggleMascot} />
         {panel === 'chat' ? <div className="app-slot" ref={slotRef} /> : null}
         {panel === 'logs' ? <LogsPanel /> : null}
         {panel === 'providers' ? <ProvidersPanel /> : null}
